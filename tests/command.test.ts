@@ -146,8 +146,6 @@ for (const kind of ["schedule", "replace", "create", "correct"] as const) {
     assert.notEqual(accepted.commandId, ids.movement);
     assert.equal(command.accepted, true);
     assert.equal(command.uncertain, false);
-    // A failed read after acceptance cannot send a second write or issue a new UUID.
-    await assert.rejects(Promise.reject(new Error("Refresh failed")), /Refresh/);
     assert.deepEqual(await command.send(changed, send), accepted);
     assert.equal(sent.length, 2);
     assert.throws(() => command.review(14), /aceptado/);
