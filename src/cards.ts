@@ -813,8 +813,17 @@ class CameraCard extends BaseCard {
     });
     const validate = () => {
       const interval = intervalInstants();
+      start.input.setCustomValidity(
+        Number.isSafeInteger(interval.startsAt) && interval.startsAt >= 0
+          ? ""
+          : "Indica una fecha de inicio válida.",
+      );
       end.input.setCustomValidity(
-        interval.endsAt <= interval.startsAt ? "El fin debe ser posterior al inicio." : "",
+        !Number.isSafeInteger(interval.endsAt) || interval.endsAt < 0
+          ? "Indica una fecha de fin válida."
+          : interval.endsAt <= interval.startsAt
+            ? "El fin debe ser posterior al inicio."
+            : "",
       );
       reason.input.setCustomValidity(reason.input.value.trim() ? "" : "Indica un motivo.");
       for (const prefix of ["temperature", "humidity"]) {
@@ -875,9 +884,20 @@ class CameraCard extends BaseCard {
         this.run(async () => {
           command.assertEditable();
           const snapshot = await this.api.getSnapshot();
-          const manual = snapshot.chambers.find((c) => c.locationId === camera.location.id)?.manual;
-          if ((manual?.id ?? null) !== (existing?.id ?? null))
-            throw new Error("La consigna ha cambiado. Cierra y vuelve a revisar.");
+          const chamber = snapshot.chambers.find((c) => c.locationId === camera.location.id);
+          const location = snapshot.locations.find((l) => l.id === camera.location.id);
+          if (
+            JSON.stringify(chamber) !== JSON.stringify(camera.chamber) ||
+            JSON.stringify(location) !== JSON.stringify(camera.location)
+          ) {
+            this.snapshot = snapshot;
+            dialog.close();
+            this.render();
+            restoreFocus();
+            throw new Error(
+              "La cámara ha cambiado. Abre de nuevo la consigna y revisa sus valores.",
+            );
+          }
           command.review(snapshot.revision);
           this.snapshot = snapshot;
         }),
@@ -1012,6 +1032,8 @@ class MovementCard extends BaseCard {
       const expanded = preserve && Boolean(history.querySelector("details")?.open);
       const count = preserve ? Number(history.querySelector("details")?.dataset.count ?? 10) : 10;
       if (!lot.input.value || !date.input.value) {
+        command = undefined;
+        reviewedSelection = undefined;
         rest.replaceChildren();
         history.replaceChildren();
         this.actions.replaceChildren();
@@ -1029,6 +1051,8 @@ class MovementCard extends BaseCard {
         if (reviewedSelection) {
           lot.input.value = reviewedSelection.lotId;
           date.input.value = reviewedSelection.occurredOn;
+        } else {
+          this.actions.replaceChildren(button("Reintentar", () => this.run(loadSelected)));
         }
         throw error;
       });
@@ -1048,6 +1072,8 @@ class MovementCard extends BaseCard {
       this.searchTimer = setTimeout(() => {
         void this.run(async () => {
           command?.assertEditable();
+          command = undefined;
+          reviewedSelection = undefined;
           rest.replaceChildren();
           history.replaceChildren();
           this.actions.replaceChildren();
@@ -1129,23 +1155,35 @@ class MovementCard extends BaseCard {
     const fields = el("div", "", "grid gap-4");
     content.append(date.wrapper, fields);
     let command: ReviewedCommand<CreateMovement | CorrectMovement, CommandReceipt> | undefined;
-    let reviewedDate = movement.occurredOn;
+    let reviewedDate: string | undefined;
     const load = async () => {
       command?.assertEditable();
       if (!date.input.value) {
+        command = undefined;
+        reviewedDate = undefined;
         fields.replaceChildren();
         dialog.querySelector("[data-dialog-actions]")!.replaceChildren();
         return;
       }
-      const options = await this.api.getMovementOptions({
-        lot_id: lotId,
-        occurred_on: date.input.value,
-        correcting: movementId,
-      });
-      // Never combine a fresh stock revision with an older edit draft.
-      const fresh = await this.api.getMovementHistory(lotId);
-      if (JSON.stringify(fresh.operations) !== JSON.stringify(history.operations))
-        throw new Error("El lote ha cambiado. Cierra y vuelve a corregir.");
+      let options: MovementOptions;
+      try {
+        options = await this.api.getMovementOptions({
+          lot_id: lotId,
+          occurred_on: date.input.value,
+          correcting: movementId,
+        });
+        // Never combine a fresh stock revision with an older edit draft.
+        const fresh = await this.api.getMovementHistory(lotId);
+        if (JSON.stringify(fresh.operations) !== JSON.stringify(history.operations))
+          throw new Error("El lote ha cambiado. Cierra y vuelve a corregir.");
+      } catch (error) {
+        if (reviewedDate !== undefined) date.input.value = reviewedDate;
+        else
+          dialog
+            .querySelector("[data-dialog-actions]")!
+            .replaceChildren(button("Reintentar", () => this.run(load)));
+        throw error;
+      }
       fields.replaceChildren();
       dialog.querySelector("[data-dialog-actions]")!.replaceChildren();
       command = this.renderMovement(
@@ -1162,15 +1200,7 @@ class MovementCard extends BaseCard {
       );
       reviewedDate = date.input.value;
     };
-    date.input.onchange = () =>
-      void this.run(async () => {
-        try {
-          await load();
-        } catch (error) {
-          date.input.value = reviewedDate;
-          throw error;
-        }
-      });
+    date.input.onchange = () => void this.run(load);
     try {
       await load();
       dialog.showModal();
@@ -1215,6 +1245,13 @@ class MovementCard extends BaseCard {
     );
     const content = el("div", "", "grid gap-4");
     container.append(source.wrapper, content);
+    const notes = notesField(editing?.notes ?? "");
+    const reason = editing ? field("Motivo de la corrección") : undefined;
+    if (reason) {
+      reason.input.maxLength = 2000;
+      reason.input.oninput = () =>
+        reason.input.setCustomValidity(reason.input.value.trim() ? "" : "Indica un motivo.");
+    }
     const renderSource = () => {
       command.assertEditable();
       content.replaceChildren();
@@ -1247,13 +1284,6 @@ class MovementCard extends BaseCard {
         amount: HTMLInputElement;
         sources: Map<string, HTMLInputElement>;
       }[] = [];
-      const reason = editing ? field("Motivo de la corrección") : undefined;
-      if (reason) {
-        reason.input.maxLength = 2000;
-        reason.input.oninput = () =>
-          reason.input.setCustomValidity(reason.input.value.trim() ? "" : "Indica un motivo.");
-      }
-      const notes = notesField(editing ? editing.notes : "");
       const updateSummary = () => {
         const total = destinations.reduce((sum, d) => sum + Number(d.amount.value), 0);
         summary.textContent = `Salida: ${total} ud · Restante: ${available - total} ud`;

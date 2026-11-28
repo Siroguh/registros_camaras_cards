@@ -33,7 +33,11 @@ var e = class extends Error {}, t = class {
 		try {
 			return this.result = await n(structuredClone(this.submitted)), this.outcome = "accepted", this.result;
 		} catch (t) {
-			throw !r && t instanceof e && (this.outcome = "rejected"), t;
+			if (t instanceof e) {
+				if (!r) this.outcome = "rejected";
+				else throw Error(`Resultado todavía incierto. Vuelve a enviar este formulario para reintentar el comando original, sin cambiar sus datos. Último intento: ${t.message}`, { cause: t });
+			}
+			throw t;
 		}
 	}
 };
@@ -528,7 +532,7 @@ var x = class extends HTMLElement {
 			endsAt: n && h.input.value === c ? n.endsAt : Date.parse(h.input.value)
 		}), b = () => {
 			let e = y();
-			h.input.setCustomValidity(e.endsAt <= e.startsAt ? "El fin debe ser posterior al inicio." : ""), _.input.setCustomValidity(_.input.value.trim() ? "" : "Indica un motivo.");
+			d.input.setCustomValidity(Number.isSafeInteger(e.startsAt) && e.startsAt >= 0 ? "" : "Indica una fecha de inicio válida."), h.input.setCustomValidity(!Number.isSafeInteger(e.endsAt) || e.endsAt < 0 ? "Indica una fecha de fin válida." : e.endsAt <= e.startsAt ? "El fin debe ser posterior al inicio." : ""), _.input.setCustomValidity(_.input.value.trim() ? "" : "Indica un motivo.");
 			for (let e of ["temperature", "humidity"]) {
 				let t = g.get(`${e}.min`), n = g.get(`${e}.max`);
 				n.setCustomValidity(t.value !== "" && n.value !== "" && Number(n.value) < Number(t.value) ? "El máximo debe ser igual o mayor que el mínimo." : "");
@@ -571,8 +575,8 @@ var x = class extends HTMLElement {
 			});
 		}, i.querySelector("[data-dialog-actions]").append(p("Actualizar revisión", () => this.run(async () => {
 			r.assertEditable();
-			let t = await this.api.getSnapshot();
-			if ((t.chambers.find((t) => t.locationId === e.location.id)?.manual?.id ?? null) !== (n?.id ?? null)) throw Error("La consigna ha cambiado. Cierra y vuelve a revisar.");
+			let t = await this.api.getSnapshot(), n = t.chambers.find((t) => t.locationId === e.location.id), a = t.locations.find((t) => t.id === e.location.id);
+			if (JSON.stringify(n) !== JSON.stringify(e.chamber) || JSON.stringify(a) !== JSON.stringify(e.location)) throw this.snapshot = t, i.close(), this.render(), o(), Error("La cámara ha cambiado. Abre de nuevo la consigna y revisa sus valores.");
 			r.review(t.revision), this.snapshot = t;
 		}))), i.showModal();
 	}
@@ -651,26 +655,26 @@ var x = class extends HTMLElement {
 			a?.assertEditable();
 			let s = this.body.scrollTop, c = e && !!i.querySelector("details")?.open, l = e ? Number(i.querySelector("details")?.dataset.count ?? 10) : 10;
 			if (!t.input.value || !n.input.value) {
-				r.replaceChildren(), i.replaceChildren(), this.actions.replaceChildren();
+				a = void 0, o = void 0, r.replaceChildren(), i.replaceChildren(), this.actions.replaceChildren();
 				return;
 			}
 			let d = {
 				lotId: t.input.value,
 				occurredOn: n.input.value
-			}, [f, p] = await Promise.all([this.api.getMovementOptions({
+			}, [f, m] = await Promise.all([this.api.getMovementOptions({
 				lot_id: d.lotId,
 				occurred_on: d.occurredOn
 			}), this.api.getMovementHistory(d.lotId)]).catch((e) => {
-				throw o && (t.input.value = o.lotId, n.input.value = o.occurredOn), e;
+				throw o ? (t.input.value = o.lotId, n.input.value = o.occurredOn) : this.actions.replaceChildren(p("Reintentar", () => this.run(u))), e;
 			});
 			o = d, r.replaceChildren(), i.replaceChildren(), this.actions.replaceChildren();
-			let m = () => u(!0);
-			a = this.renderMovement(r, f, n.input.value, void 0, m, m), this.renderHistory(i, p, m, l), i.querySelector("details").open = c, this.body.scrollTop = e ? s : 0;
+			let h = () => u(!0);
+			a = this.renderMovement(r, f, n.input.value, void 0, h, h), this.renderHistory(i, m, h, l), i.querySelector("details").open = c, this.body.scrollTop = e ? s : 0;
 		}, d = () => this.run(u);
 		e.input.oninput = () => {
 			clearTimeout(this.searchTimer), this.searchTimer = setTimeout(() => {
 				this.run(async () => {
-					a?.assertEditable(), r.replaceChildren(), i.replaceChildren(), this.actions.replaceChildren(), t.input.value = "", await c();
+					a?.assertEditable(), a = void 0, o = void 0, r.replaceChildren(), i.replaceChildren(), this.actions.replaceChildren(), t.input.value = "", await c();
 				});
 			}, 300);
 		}, t.input.onchange = () => void d(), n.input.onchange = () => void d(), this.body.append(e.wrapper, t.wrapper, s, n.wrapper, r, i), await c();
@@ -698,30 +702,30 @@ var x = class extends HTMLElement {
 		s.replaceWith(c);
 		let l = m("Fecha", "date", i.occurredOn), u = f("div", "", "grid gap-4");
 		c.append(l.wrapper, u);
-		let d, p = i.occurredOn, h = async () => {
+		let d, h, g = async () => {
 			if (d?.assertEditable(), !l.input.value) {
-				u.replaceChildren(), a.querySelector("[data-dialog-actions]").replaceChildren();
+				d = void 0, h = void 0, u.replaceChildren(), a.querySelector("[data-dialog-actions]").replaceChildren();
 				return;
 			}
-			let o = await this.api.getMovementOptions({
-				lot_id: e,
-				occurred_on: l.input.value,
-				correcting: t
-			}), s = await this.api.getMovementHistory(e);
-			if (JSON.stringify(s.operations) !== JSON.stringify(r.operations)) throw Error("El lote ha cambiado. Cierra y vuelve a corregir.");
+			let o;
+			try {
+				o = await this.api.getMovementOptions({
+					lot_id: e,
+					occurred_on: l.input.value,
+					correcting: t
+				});
+				let n = await this.api.getMovementHistory(e);
+				if (JSON.stringify(n.operations) !== JSON.stringify(r.operations)) throw Error("El lote ha cambiado. Cierra y vuelve a corregir.");
+			} catch (e) {
+				throw h === void 0 ? a.querySelector("[data-dialog-actions]").replaceChildren(p("Reintentar", () => this.run(g))) : l.input.value = h, e;
+			}
 			u.replaceChildren(), a.querySelector("[data-dialog-actions]").replaceChildren(), d = this.renderMovement(u, o, l.input.value, i, async () => {
 				a.close(), await n(), this.shadowRoot.getElementById(`movement-${t}`)?.focus({ preventScroll: !0 });
-			}, h), p = l.input.value;
+			}, g), h = l.input.value;
 		};
-		l.input.onchange = () => void this.run(async () => {
-			try {
-				await h();
-			} catch (e) {
-				throw l.input.value = p, e;
-			}
-		});
+		l.input.onchange = () => void this.run(g);
 		try {
-			await h(), a.showModal();
+			await g(), a.showModal();
 		} catch (e) {
 			throw a.remove(), e;
 		}
@@ -734,31 +738,31 @@ var x = class extends HTMLElement {
 			label: l(e)
 		})), a?.sourceLocationId ?? ""), _ = f("div", "", "grid gap-4");
 		e.append(d.wrapper, _);
-		let v = () => {
+		let v = h(a?.notes ?? ""), b = a ? m("Motivo de la corrección") : void 0;
+		b && (b.input.maxLength = 2e3, b.input.oninput = () => b.input.setCustomValidity(b.input.value.trim() ? "" : "Indica un motivo."));
+		let x = () => {
 			c.assertEditable(), _.replaceChildren();
 			let t = e.closest("dialog")?.querySelector("[data-dialog-actions]") ?? this.actions;
 			if (t.replaceChildren(), !d.input.value) return;
-			let i = n.portions.filter((e) => e.locationId === d.input.value && e.remaining > 0), l = i.reduce((e, t) => e + t.remaining, 0), u = a?.sourceLocationId === d.input.value ? a : void 0, v = g("Tipo", [{
+			let i = n.portions.filter((e) => e.locationId === d.input.value && e.remaining > 0), l = i.reduce((e, t) => e + t.remaining, 0), u = a?.sourceLocationId === d.input.value ? a : void 0, h = g("Tipo", [{
 				value: "full",
 				label: "Completo"
 			}, {
 				value: "split",
 				label: "Parcial / reparto"
-			}], a ? "split" : "full"), b = f("form", "", "grid gap-4"), x = f("div", "", "grid gap-4"), S = f("p"), C = m("Mezcla física", "checkbox", "", !1);
-			C.input.checked = a?.mixSources ?? !1;
-			let w = [], T = a ? m("Motivo de la corrección") : void 0;
-			T && (T.input.maxLength = 2e3, T.input.oninput = () => T.input.setCustomValidity(T.input.value.trim() ? "" : "Indica un motivo."));
-			let E = h(a ? a.notes : ""), D = () => {
-				let e = w.reduce((e, t) => e + Number(t.amount.value), 0);
-				S.textContent = `Salida: ${e} ud · Restante: ${l - e} ud`;
-			}, O = (e) => {
+			}], a ? "split" : "full"), x = f("form", "", "grid gap-4"), S = f("div", "", "grid gap-4"), C = f("p"), w = m("Mezcla física", "checkbox", "", !1);
+			w.input.checked = a?.mixSources ?? !1;
+			let T = [], E = () => {
+				let e = T.reduce((e, t) => e + Number(t.amount.value), 0);
+				C.textContent = `Salida: ${e} ud · Restante: ${l - e} ud`;
+			}, D = (e) => {
 				let t = f("div", "", "grid min-w-0 gap-3 border border-solid border-ha-border p-3"), n = g("Destino", (this.snapshot?.locations ?? []).filter((e) => !e.archived && e.id !== d.input.value).map((e) => ({
 					value: e.id,
 					label: e.name
-				})), e?.locationId), r = m("Cantidad", "number", e ? String(e.quantity) : v.input.value === "full" ? String(l) : "");
-				r.input.min = "1", r.input.max = String(l), r.input.step = "1", r.input.readOnly = v.input.value === "full";
+				})), e?.locationId), r = m("Cantidad", "number", e ? String(e.quantity) : h.input.value === "full" ? String(l) : "");
+				r.input.min = "1", r.input.max = String(l), r.input.step = "1", r.input.readOnly = h.input.value === "full";
 				let a = /* @__PURE__ */ new Map();
-				if (t.append(n.wrapper, r.wrapper), v.input.value === "split" && !C.input.checked) {
+				if (t.append(n.wrapper, r.wrapper), h.input.value === "split" && !w.input.checked) {
 					t.append(f("p", "Procedencia", "text-sm text-ha-secondary"));
 					for (let n of i) {
 						let r = m(`#${n.sequence} · ${n.occurredAt} · ${n.precision} · ${n.remaining} ud`, "number", String(e?.contributions?.find((e) => e.portionId === n.id)?.quantity ?? 0));
@@ -771,40 +775,40 @@ var x = class extends HTMLElement {
 					amount: r.input,
 					sources: a
 				};
-				w.push(o), v.input.value !== "full" && t.append(p("Quitar", () => {
-					w.splice(w.indexOf(o), 1), t.remove(), D();
-				})), r.input.oninput = D, x.append(t), D();
-			}, k = p("Añadir destino", () => {
+				T.push(o), h.input.value !== "full" && t.append(p("Quitar", () => {
+					T.splice(T.indexOf(o), 1), t.remove(), E();
+				})), r.input.oninput = E, S.append(t), E();
+			}, O = p("Añadir destino", () => {
 				let e = this.body.scrollTop;
-				O(), this.body.scrollTop = e, w.at(-1)?.location.focus({ preventScroll: !0 });
-				let t = w.at(-1);
+				D(), this.body.scrollTop = e, T.at(-1)?.location.focus({ preventScroll: !0 });
+				let t = T.at(-1);
 				t && y(t.node);
 			});
-			k.hidden = !0;
-			let A = () => {
-				c.assertEditable(), w.length = 0, x.replaceChildren(), k.hidden = v.input.value === "full", C.wrapper.hidden = v.input.value === "full", O();
+			O.hidden = !0;
+			let k = () => {
+				c.assertEditable(), T.length = 0, S.replaceChildren(), O.hidden = h.input.value === "full", w.wrapper.hidden = h.input.value === "full", D();
 			};
-			v.input.onchange = () => void this.run(async () => A()), C.input.onchange = () => void this.run(async () => A());
-			let j = p(a ? "Guardar" : "Registrar", () => {});
-			if (j.type = "submit", b.append(v.wrapper, C.wrapper, x, k, S), b.append(E.wrapper), T && b.append(T.wrapper), _.append(b), this.dockSubmit(b, j), t.append(p("Actualizar revisión", () => this.run(async () => {
+			h.input.onchange = () => void this.run(async () => k()), w.input.onchange = () => void this.run(async () => k());
+			let A = p(a ? "Guardar" : "Registrar", () => {});
+			if (A.type = "submit", x.append(h.wrapper, w.wrapper, S, O, C), x.append(v.wrapper), b && x.append(b.wrapper), _.append(x), this.dockSubmit(x, A), t.append(p("Actualizar revisión", () => this.run(async () => {
 				c.assertEditable(), await s();
 			}))), u) {
-				k.hidden = !1;
-				for (let e of u.destinations) O(e);
-			} else A();
-			b.onsubmit = (i) => {
-				if (i.preventDefault(), T && !c.uncertain && (T.input.setCustomValidity(T.input.value.trim() ? "" : "Indica un motivo."), !b.reportValidity())) return;
+				O.hidden = !1;
+				for (let e of u.destinations) D(e);
+			} else k();
+			x.onsubmit = (i) => {
+				if (i.preventDefault(), b && !c.uncertain && (b.input.setCustomValidity(b.input.value.trim() ? "" : "Indica un motivo."), !x.reportValidity())) return;
 				let s = {
 					lot_id: n.lotId,
 					occurred_on: r,
 					source_location_id: d.input.value,
-					mix_sources: C.input.checked && v.input.value === "split",
-					notes: E.input.value.trim(),
-					...a && T ? {
+					mix_sources: w.input.checked && h.input.value === "split",
+					notes: v.input.value.trim(),
+					...a && b ? {
 						movement_id: a.id,
-						reason: T.input.value.trim()
+						reason: b.input.value.trim()
 					} : {},
-					destinations: w.map((e) => ({
+					destinations: T.map((e) => ({
 						locationId: e.location.value,
 						quantity: Number(e.amount.value),
 						...e.sources.size ? { contributions: [...e.sources].filter(([, e]) => Number(e.value) > 0).map(([e, t]) => ({
@@ -829,7 +833,7 @@ var x = class extends HTMLElement {
 				});
 			};
 		};
-		return d.input.onchange = () => void this.run(async () => v()), a && v(), c;
+		return d.input.onchange = () => void this.run(async () => x()), a && x(), c;
 	}
 }, T = class extends HTMLElement {
 	config = { type: "" };

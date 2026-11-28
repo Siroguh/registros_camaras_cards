@@ -195,11 +195,15 @@ for (const correcting of [false, true]) {
             })
           : api.createMovement({ ...envelope, ...payload });
       if (previouslyUncertain) await assert.rejects(state.send(payload, send));
-      await assert.rejects(
-        state.send(payload, send),
-        (error: unknown) =>
-          error instanceof CommandRejected &&
-          error.message === "Validation error: Revisa las cantidades y procedencias del reparto.",
+      await assert.rejects(state.send(payload, send), (error: unknown) =>
+        previouslyUncertain
+          ? error instanceof Error &&
+            error.cause instanceof CommandRejected &&
+            /Resultado todavía incierto.*comando original.*Revisa las cantidades/.test(
+              error.message,
+            )
+          : error instanceof CommandRejected &&
+            error.message === "Validation error: Revisa las cantidades y procedencias del reparto.",
       );
       assert.equal(state.uncertain, previouslyUncertain);
       if (previouslyUncertain) {

@@ -154,6 +154,8 @@ test("movement UI freezes the entire draft, uses options revision and only retri
     if (message.service === "create_movement") {
       attempts++;
       if (attempts === 1) throw new Error("Connection failed");
+      if (attempts === 2)
+        throw { code: "service_validation_error", message: "Revision changed; refresh and review" };
       failRefresh = true;
       return { response: receipt((message.service_data as { command_id: string }).command_id, 14) };
     }
@@ -190,8 +192,13 @@ test("movement UI freezes the entire draft, uses options revision and only retri
     queries,
   );
   await submit(root);
+  assert.match(root.textContent!, /Resultado todavía incierto.*comando original/);
+  assert.equal(button(root, "Actualizar revisión").disabled, true);
+  assert.equal(button(root, "Registrar").disabled, false);
+  await submit(root);
   const writes = sent.filter((message) => message.service === "create_movement");
   assert.deepEqual(writes[1], writes[0]);
+  assert.deepEqual(writes[2], writes[0]);
   assert.equal(
     (writes[0]!.service_data as { expected_revision: number }).expected_revision,
     options.expectedRevision,
@@ -202,7 +209,7 @@ test("movement UI freezes the entire draft, uses options revision and only retri
   failRefresh = false;
   button(root, "Actualizar").click();
   await setImmediate();
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 3);
   assert.ok(field(root, "Origen"));
 });
 
@@ -384,6 +391,19 @@ for (const replace of [false, true]) {
     await submit(dialog);
     assert.equal(attempts, 0);
     reason.value = `  ${"A".repeat(2500)}  `;
+    field(dialog, "Hasta").value = "10000-01-01T12:00";
+    await submit(dialog);
+    assert.equal(attempts, 0);
+    assert.equal(reason.disabled, false);
+    field(dialog, "Hasta").value = "2030-01-01T00:00";
+    if (!replace) {
+      const start = field(dialog, "Desde");
+      const validStart = start.value;
+      start.value = "10000-01-01T12:00";
+      await submit(dialog);
+      assert.equal(attempts, 0);
+      start.value = validStart;
+    }
     await submit(dialog);
     assert.equal(attempts, 1);
     assert.equal(reason.disabled, true);
@@ -399,6 +419,83 @@ for (const replace of [false, true]) {
     assert.equal("revision" in payload, false);
     assert.equal("id" in payload, false);
     assert.equal(root.querySelector("dialog"), null);
+  });
+}
+
+test("manual revision refresh requires reviewing changed automatic limits before sending", async () => {
+  const updated = structuredClone(snapshot);
+  updated.revision++;
+  updated.chambers[0]!.effective = { ...limits, temperature: { min: 9, max: 12 } };
+  updated.chambers[0]!.automatic = updated.chambers[0]!.effective;
+  let attempts = 0;
+  const { hass, sent } = connection((message) => {
+    if (message.service === "get_snapshot") return { response: updated };
+    if (message.service === "schedule_manual") {
+      if (++attempts === 1) throw { code: "service_validation_error", message: "Revision changed" };
+      return {
+        response: planReceipt((message.service_data as { command_id: string }).command_id, 14),
+      };
+    }
+    return reads(message);
+  });
+  const card = await makeCard("camera", hass);
+  const root = card.shadowRoot!;
+  button(root, "Consigna manual").click();
+  let dialog = root.querySelector("dialog")!;
+  field(dialog, "Hasta").value = "2030-01-01T00:00";
+  field(dialog, "Motivo").value = "Control";
+  await submit(dialog);
+  assert.equal(attempts, 1);
+  button(dialog, "Actualizar revisión").click();
+  await setImmediate();
+  assert.equal(root.querySelector("dialog"), null);
+  assert.match(root.textContent!, /La cámara ha cambiado/);
+  assert.equal(attempts, 1);
+  button(root, "Consigna manual").click();
+  dialog = root.querySelector("dialog")!;
+  assert.equal(field(dialog, "Temperatura mínima (°C)").value, "9");
+  assert.equal(field(dialog, "Temperatura máxima (°C)").value, "12");
+  field(dialog, "Hasta").value = "2030-01-01T00:00";
+  field(dialog, "Motivo").value = "Control revisado";
+  await submit(dialog);
+  const writes = sent.filter((message) => message.service === "schedule_manual");
+  const first = writes[0]!.service_data as Record<string, unknown>;
+  const last = writes[1]!.service_data as Record<string, unknown>;
+  assert.notEqual(last.command_id, first.command_id);
+  assert.equal(last.expected_revision, updated.revision);
+  assert.deepEqual(last.limits, updated.chambers[0]!.effective);
+});
+
+for (const correcting of [false, true]) {
+  test(`${correcting ? "correction" : "creation"} can retry a failed date read after discarding its draft`, async () => {
+    let unavailable = false;
+    const { hass } = connection((message) => {
+      if (unavailable && message.service === "get_movement_options")
+        throw new Error("Snapshot unavailable");
+      return reads(message);
+    });
+    const card = await makeCard("movement", hass);
+    const root = card.shadowRoot!;
+    await change(field(root, "Lote"), ids.lot);
+    let scope: ParentNode = root;
+    if (correcting) {
+      button(root, "Corregir").click();
+      await setImmediate();
+      scope = root.querySelector("dialog")!;
+    } else await change(field(scope, "Origen"), "camera");
+    await change(field(scope, "Fecha"), "");
+    assert.equal(scope.querySelector("form"), null);
+    unavailable = true;
+    await change(field(scope, "Fecha"), "2030-01-01");
+    assert.equal(field(scope, "Fecha").value, "2030-01-01");
+    assert.match(scope.textContent!, /Snapshot unavailable/);
+    unavailable = false;
+    button(scope, "Reintentar").click();
+    await setImmediate();
+    assert.equal(field(scope, "Fecha").value, "2030-01-01");
+    assert.ok(field(scope, "Origen"));
+    if (!correcting) await change(field(scope, "Origen"), "camera");
+    assert.ok(scope.querySelector("form"));
   });
 }
 
@@ -477,7 +574,10 @@ for (const correcting of [false, true]) {
     data.locations.push({ ...data.locations[2]!, id: "other-archive" });
     const archivedOptions = {
       ...options,
-      portions: options.portions.map((portion) => ({ ...portion, locationId: "archived" })),
+      portions: [
+        ...options.portions.map((portion) => ({ ...portion, locationId: "archived" })),
+        { ...options.portions[0]!, id: "other-source", locationId: "camera", remaining: 3 },
+      ],
       positions: [{ locationId: "archived", quantity: 10 }],
     };
     const archivedMovement = { ...movement, sourceLocationId: "archived" };
@@ -507,9 +607,19 @@ for (const correcting of [false, true]) {
     const source = field(scope, "Origen") as HTMLSelectElement;
     assert.equal(source.value, "archived");
     assert.equal(source.selectedOptions[0]!.textContent, "Cámara archivada");
+    field(scope, "Notas").value = "Borrador conservado\nSegunda línea";
+    await change(source, "camera");
+    assert.equal(field(scope, "Notas").value, "Borrador conservado\nSegunda línea");
+    await change(source, "archived");
+    if (correcting) assert.equal(field(scope, "Motivo de la corrección").value, "Revisado");
     assert.equal(field(scope, "Destino").querySelector('[value="other-archive"]'), null);
     field(scope, "Destino").value = "storage";
     await submit(scope);
+    assert.equal(
+      (sent.find((message) => message.service === service)!.service_data as { notes: string })
+        .notes,
+      "Borrador conservado\nSegunda línea",
+    );
     assert.equal(
       (
         sent.find((message) => message.service === service)!.service_data as {

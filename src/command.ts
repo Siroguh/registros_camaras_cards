@@ -46,7 +46,14 @@ export class ReviewedCommand<T extends object, R = unknown> {
       this.outcome = "accepted";
       return this.result;
     } catch (error) {
-      if (!wasUncertain && error instanceof CommandRejected) this.outcome = "rejected";
+      if (error instanceof CommandRejected) {
+        if (!wasUncertain) this.outcome = "rejected";
+        else
+          throw new Error(
+            `Resultado todavía incierto. Vuelve a enviar este formulario para reintentar el comando original, sin cambiar sus datos. Último intento: ${error.message}`,
+            { cause: error },
+          );
+      }
       throw error;
     }
   }
