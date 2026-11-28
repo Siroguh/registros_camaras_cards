@@ -1,14 +1,11 @@
-const isConfirmedRejection = (error: unknown) =>
-  typeof error === "object" &&
-  error !== null &&
-  "message" in error &&
-  (error.message === "Revision changed; refresh and review" ||
-    error.message === "Operation rejected");
+/** A native HA service_validation_error proves this attempt was rejected. */
+export class CommandRejected extends Error {}
 
 /** Freeze uncertain writes; only a confirmed rejection allows a newly reviewed revision. */
-export class ReviewedCommand<T extends Record<string, unknown>> {
+export class ReviewedCommand<T extends object, R = unknown> {
   private submitted?: { payload: T; expected_revision: number; command_id: string };
-  private outcome: "new" | "uncertain" | "rejected" = "new";
+  private outcome: "new" | "uncertain" | "rejected" | "accepted" = "new";
+  private result?: R;
   private revision: number;
   constructor(revision: number) {
     this.revision = revision;
@@ -16,16 +13,27 @@ export class ReviewedCommand<T extends Record<string, unknown>> {
   get uncertain() {
     return this.outcome === "uncertain";
   }
-  review(revision: number) {
+  get accepted() {
+    return this.outcome === "accepted";
+  }
+  assertEditable() {
     if (this.uncertain)
-      throw new Error("Resultado incierto: reintenta Crear para recuperar el recibo original.");
+      throw new Error("Resultado incierto: reintenta el envío para recuperar el recibo original.");
+  }
+  review(revision: number) {
+    this.assertEditable();
+    if (this.accepted) throw new Error("Comando aceptado. Inicia una nueva operación.");
     this.revision = revision;
     this.submitted = undefined;
     this.outcome = "new";
   }
-  async send<R>(payload: T, send: (command: NonNullable<typeof this.submitted>) => Promise<R>) {
+  async send(
+    payload: T,
+    send: (command: NonNullable<typeof this.submitted>) => Promise<R>,
+  ): Promise<R> {
+    if (this.accepted) return this.result!;
     if (this.outcome === "rejected")
-      throw new Error("Actualiza la revisión y revisa los datos antes de volver a crear.");
+      throw new Error("Actualiza la revisión y revisa los datos antes de volver a enviar.");
     this.submitted ??= {
       payload: structuredClone(payload),
       expected_revision: this.revision,
@@ -34,9 +42,11 @@ export class ReviewedCommand<T extends Record<string, unknown>> {
     const wasUncertain = this.uncertain;
     this.outcome = "uncertain";
     try {
-      return await send(structuredClone(this.submitted));
+      this.result = await send(structuredClone(this.submitted));
+      this.outcome = "accepted";
+      return this.result;
     } catch (error) {
-      if (!wasUncertain && isConfirmedRejection(error)) this.outcome = "rejected";
+      if (!wasUncertain && error instanceof CommandRejected) this.outcome = "rejected";
       throw error;
     }
   }
