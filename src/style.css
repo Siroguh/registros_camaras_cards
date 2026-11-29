@@ -1,5 +1,7 @@
 @import "tailwindcss" source(none);
 @source "./cards.ts";
+/* TypeScript identifiers, DOM properties and comments are not utility classes. */
+@source not inline("visible static container hidden shrink resize");
 
 :host {
   @apply block min-h-0;

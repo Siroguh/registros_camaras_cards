@@ -1,43 +1,163 @@
-import type { Camera, Entry, Hass, History, Lot, Manual, Options, Ranges, Snapshot } from "./cards";
+import { CommandRejected } from "./command.ts";
 
-type Limits = { temperature: { min: number; max: number }; humidity: { min: number; max: number } };
-type Chamber = {
-  locationId: string;
-  status: string;
-  effective: Limits | null;
-  automatic: Limits | null;
-  manual: { id: string; startsAt: number; endsAt: number; reason: string; limits: Limits } | null;
-  proposal: { id: string; limits: Limits | null; createdAt: number } | null;
-  occupants?: { lotId: string; quantity: number }[];
+/** The current native HA service contracts. Presentation belongs to the cards. */
+export type Hass = {
+  callWS<T>(message: Record<string, unknown>): Promise<T>;
+  states: Record<string, { state: string; attributes: Record<string, unknown> }>;
+  themes?: { darkMode: boolean };
+  locale?: { language: string };
 };
-type RawSnapshot = {
-  apiVersion: number;
-  status: string;
+export type Entry = { id: string; title: string; ready: boolean };
+export type Limits = {
+  temperature: { min: number; max: number };
+  humidity: { min: number; max: number };
+};
+type Actor =
+  | { type: "user"; userId: string }
+  | { type: "integration"; userId: string; keyId: string };
+type Deviations = { temperature: number; humidity: number };
+export type Manual = {
+  id: string;
+  startsAt: number;
+  endsAt: number;
+  reason: string;
+  limits: Limits;
+  actor: Actor;
+};
+export type Chamber = {
+  locationId: string;
+  status: "empty" | "no_plan" | "no_phase" | "compatible" | "conflict";
+  effective: Limits | null;
+  ideal: Limits | null;
+  automatic: Limits | null;
+  automaticDeviations: Deviations | null;
+  automaticId: string | null;
+  automaticOrigin: {
+    startsAt: number;
+    replacesId: string | null;
+    confirmationCommandId: string;
+    actor: Actor;
+  } | null;
+  manual: Manual | null;
+  proposal: {
+    id: string;
+    contextKey: string;
+    limits: Limits | null;
+    deviations: Deviations | null;
+    createdAt: number;
+    dueAt: number;
+    overdue: boolean;
+  } | null;
+  occupants: {
+    lotId: string;
+    quantity: number;
+    age: number;
+    baseVersionId: string | null;
+    privateRevisionId: string | null;
+    stepKey: string | null;
+    limits: Limits | null;
+  }[];
+};
+export type Location = {
+  id: string;
+  name: string;
+  kind: "chamber" | "storage" | "terminal";
+  archived: boolean;
+  centreId: string;
+  description: string | null;
+};
+export type Snapshot = {
+  apiVersion: 1;
+  status: "ready" | "pending";
   revision: number;
+  centreId: string;
+  planRevision: number;
+  sampledAt: string;
+  tasks: unknown[];
   lotCodes: Record<string, string>;
-  locations: { id: string; name: string; kind: string; archived: boolean }[];
+  locations: Location[];
   chambers: Chamber[];
 };
-type RawLot = { id: string; code: string; timeZone: string; version: number };
-const ranges = (v: Limits | null): Ranges | null =>
-  v
-    ? {
-        temperaturaMin: v.temperature.min,
-        temperaturaMax: v.temperature.max,
-        humedadMin: v.humidity.min,
-        humedadMax: v.humidity.max,
-      }
-    : null;
-const limits = (v: Ranges): Limits => ({
-  temperature: { min: v.temperaturaMin, max: v.temperaturaMax },
-  humidity: { min: v.humedadMin, max: v.humedadMax },
-});
-const lot = (v: RawLot): Lot => ({
-  id: v.id,
-  codigo: v.code,
-  zonaHoraria: v.timeZone,
-  revision: v.version,
-});
+export type Lot = { id: string; code: string };
+export type LotPage = {
+  asOf: string;
+  items: { lot: Lot; positions: { location: Location; quantity: number }[] }[];
+  nextBefore: number | null;
+};
+export type Portion = {
+  id: string;
+  locationId: string;
+  remaining: number;
+  occurredAt: string;
+  precision: "exact" | "mixed";
+  sequence: number;
+  operationId: string;
+  movementId: string | null;
+  quantity: number;
+  origins: { portionId: string; quantity: number }[];
+};
+export type MovementOptions = {
+  lotId: string;
+  expectedRevision: number;
+  occurredAt: string;
+  sequence: number;
+  positions: { locationId: string; quantity: number }[];
+  portions: Portion[];
+};
+export type Destination = {
+  locationId: string;
+  quantity: number;
+  contributions?: { portionId: string; quantity: number }[];
+};
+export type CommandReceipt = {
+  commandId: string;
+  eventId: string;
+  stream: string;
+  version: number;
+};
+export type Movement = {
+  id: string;
+  sequence: number;
+  occurredOn: string;
+  occurredAt: string;
+  sourceLocationId: string | null;
+  destinations: Destination[];
+  mixSources: boolean;
+  mixContributions?: { portionId: string; quantity: number }[];
+  notes: string;
+  actor: Actor;
+  recordedAt: string;
+  annulled: boolean;
+  lastReceipt: CommandReceipt;
+};
+export type MovementHistory = {
+  lotId: string;
+  asOf: string;
+  operations: Movement[];
+  receipt: CommandReceipt;
+};
+type Projected<T> =
+  | { status: "projected"; data: T }
+  | { status: "pending"; receipt: CommandReceipt; projectedVersion: number };
+export type Command = { command_id: string; expected_revision: number };
+export type CreateLot = { code: string; quantity: number; started_on: string };
+export type ScheduleManual = {
+  location_id: string;
+  limits: Limits;
+  starts_at: number;
+  ends_at: number;
+  reason: string;
+};
+export type ReplaceManual = ScheduleManual & { manual_id: string };
+export type CreateMovement = {
+  lot_id: string;
+  occurred_on: string;
+  source_location_id: string;
+  mix_sources: boolean;
+  destinations: Destination[];
+  notes: string;
+};
+export type CorrectMovement = CreateMovement & { movement_id: string; reason: string };
 
 export async function entries(hass: Hass): Promise<Entry[]> {
   const values = await hass.callWS<{ entry_id: string; title: string; state: string }[]>({
@@ -47,259 +167,98 @@ export async function entries(hass: Hass): Promise<Entry[]> {
   return values.map((v) => ({ id: v.entry_id, title: v.title, ready: v.state === "loaded" }));
 }
 
-export async function service<T>(
-  hass: Hass,
-  entry: string,
-  name: string,
-  data: Record<string, unknown> = {},
-): Promise<T> {
-  const result = await hass.callWS<{ response: T }>({
-    type: "call_service",
-    domain: "registros_camaras",
-    service: name,
-    service_data: { config_entry_id: entry, ...data },
-    return_response: true,
-  });
-  return result.response;
-}
-
-function snapshot(v: RawSnapshot): Snapshot {
-  if (v.apiVersion !== 1 || v.status !== "ready")
-    throw new Error("El centro está sincronizando. Actualiza en unos segundos.");
-  return {
-    revision: v.revision,
-    ubicaciones: v.locations.filter((l) => !l.archived).map((l) => ({ id: l.id, nombre: l.name })),
-    camaras: v.locations
-      .filter((l) => l.kind !== "terminal" && !l.archived)
-      .map((location) => {
-        const c = v.chambers.find((c) => c.locationId === location.id);
-        const m = c?.manual;
-        const manual: Manual | null = m
-          ? {
-              ...ranges(m.limits)!,
-              id: m.id,
-              revision: v.revision,
-              zonaHoraria: Intl.DateTimeFormat().resolvedOptions().timeZone,
-              vigenteDesde: new Date(m.startsAt).toISOString(),
-              vigenteHasta: new Date(m.endsAt).toISOString(),
-              motivo: m.reason,
-            }
-          : null;
-        return {
-          revision: v.revision,
-          ubicacionId: location.id,
-          nombre: location.name,
-          estado: c?.status ?? "empty",
-          origen: m ? "manual" : c?.automatic ? "automatica_confirmada" : "ninguna",
-          consigna: ranges(c?.effective ?? null),
-          manual,
-          manualHasta: manual?.vigenteHasta ?? null,
-          consignaId: manual?.id ?? null,
-          lotes: (c?.occupants ?? []).map((o) => ({
-            codigo: v.lotCodes[o.lotId] ?? o.lotId,
-            cantidad: o.quantity,
-          })),
-          pendiente: c?.proposal
-            ? {
-                id: c.proposal.id,
-                propuesta: ranges(c.proposal.limits),
-                motivo: c.status,
-                detectadoEn: new Date(c.proposal.createdAt).toISOString(),
-              }
-            : null,
-        } satisfies Camera;
-      }),
-  };
-}
-
-// UI view models retain the layout's vocabulary. Only these explicit native HA services cross the wire.
-export async function request<T>(
-  hass: Hass,
-  entry: string,
-  operation: string,
-  data: Record<string, unknown> = {},
-): Promise<T> {
-  return (await operationResult(hass, entry, operation, data)) as T;
-}
-async function operationResult(
-  hass: Hass,
-  entry: string,
-  operation: string,
-  data: Record<string, unknown>,
-): Promise<unknown> {
-  const call = <T>(name: string, body: Record<string, unknown> = {}) =>
-    service<T>(hass, entry, name, body);
-  if (operation === "snapshot") return snapshot(await call<RawSnapshot>("get_snapshot"));
-  if (operation === "lots") {
-    const page = await call<{ items: { lot: RawLot }[]; nextBefore: number | null }>(
-      "get_lots",
-      data,
-    );
-    return { lotes: page.items.map((v) => lot(v.lot)), nextBefore: page.nextBefore };
+export class NativeClient {
+  private hass: Hass;
+  private entry: string;
+  private verifyContext: () => void;
+  constructor(hass: Hass, entry: string, verifyContext: () => void = () => {}) {
+    this.hass = hass;
+    this.entry = entry;
+    this.verifyContext = verifyContext;
   }
-  if (operation === "movement_options") {
-    const options = await call<{
-      expectedRevision: number;
-      portions: {
-        id: string;
-        locationId: string;
-        remaining: number;
-        occurredAt: string;
-        precision: string;
-        sequence: number;
-      }[];
-    }>("get_movement_options", {
-      lot_id: data.lot_id,
-      occurred_on: data.date,
-      ...(data.movement_id ? { correcting: data.movement_id } : {}),
+  private async call<T>(name: string, data: object = {}): Promise<T> {
+    const result = await this.hass.callWS<{ response: T }>({
+      type: "call_service",
+      domain: "registros_camaras",
+      service: name,
+      service_data: { config_entry_id: this.entry, ...data },
+      return_response: true,
     });
-    const detail = await call<{ status: string; lot: RawLot }>("get_lot", { lot_id: data.lot_id });
-    if (detail.status !== "projected") throw new Error("El lote está sincronizando.");
-    return {
-      lote: { ...lot(detail.lot), revision: options.expectedRevision },
-      fecha: data.date,
-      porciones: options.portions
-        .filter((p) => p.remaining > 0)
-        .map((p) => ({
-          id: p.id,
-          ubicacionId: p.locationId,
-          restante: p.remaining,
-          fecha: p.occurredAt,
-          precision: p.precision,
-          orden: p.sequence,
-        })),
-    } as Options;
+    this.verifyContext();
+    return result.response;
   }
-  if (operation === "movements") {
-    const result = await call<{
-      status: string;
-      data: {
-        operations: {
-          id: string;
-          sequence: number;
-          occurredOn: string;
-          sourceLocationId: string | null;
-          annulled: boolean;
-          mixSources: boolean;
-          destinations: {
-            locationId: string;
-            quantity: number;
-            contributions?: { portionId: string; quantity: number }[];
-          }[];
-          lastReceipt: { eventType: string };
-        }[];
-      };
-    }>("get_movement_history", { lot_id: data.lot_id });
+  private async command(name: string, data: Command): Promise<CommandReceipt> {
+    const receipt = await this.call<CommandReceipt>(name, data).catch((error: unknown) => {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "service_validation_error" &&
+        "message" in error &&
+        typeof error.message === "string"
+      )
+        throw new CommandRejected(error.message, { cause: error });
+      throw error;
+    });
+    if (
+      receipt?.commandId !== data.command_id ||
+      typeof receipt.commandId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        receipt.commandId,
+      ) ||
+      typeof receipt.stream !== "string" ||
+      receipt.stream.length === 0 ||
+      !Number.isSafeInteger(receipt.version) ||
+      receipt.version < 1 ||
+      typeof receipt.eventId !== "string" ||
+      receipt.eventId.length === 0 ||
+      receipt.eventId.length > 1000
+    )
+      throw new Error("Recibo no confirmado: reintenta para recuperar el resultado original.");
+    return receipt;
+  }
+  async getSnapshot(): Promise<Snapshot> {
+    const value = await this.call<Snapshot>("get_snapshot");
+    if (value.apiVersion !== 1 || value.status !== "ready")
+      throw new Error("El centro está sincronizando. Actualiza en unos segundos.");
+    return value;
+  }
+  getLots(query: { search?: string; before?: number } = {}): Promise<LotPage> {
+    return this.call("get_lots", query);
+  }
+  getMovementOptions(query: {
+    lot_id: string;
+    occurred_on: string;
+    correcting?: string;
+  }): Promise<MovementOptions> {
+    return this.call("get_movement_options", query);
+  }
+  async getMovementHistory(lotId: string): Promise<MovementHistory> {
+    const result = await this.call<Projected<MovementHistory>>("get_movement_history", {
+      lot_id: lotId,
+    });
     if (result.status !== "projected") throw new Error("El historial está sincronizando.");
-    const detail = await call<{ status: string; lot: RawLot }>("get_lot", { lot_id: data.lot_id });
-    if (detail.status !== "projected") throw new Error("El lote está sincronizando.");
-    return {
-      lote: lot(detail.lot),
-      movimientos: result.data.operations
-        .filter((m) => !m.annulled)
-        .map((m) => ({
-          id: m.id,
-          orden: m.sourceLocationId === null ? 0 : m.sequence,
-          fecha: m.occurredOn,
-          ubicacionOrigenId: m.sourceLocationId,
-          mezclarOrigen: m.mixSources,
-          corregidoEn: m.lastReceipt.eventType === "MovementCorrected" ? m.occurredOn : null,
-          destinos: m.destinations.map((d) => ({
-            ubicacionId: d.locationId,
-            cantidad: d.quantity,
-            procedencias: d.contributions?.map((c) => ({
-              porcionId: c.portionId,
-              cantidad: c.quantity,
-            })),
-          })),
-        })),
-    } satisfies History;
+    return result.data;
   }
-  return sendCommand(call, operation, data);
-}
-
-type Payload = Ranges & {
-  id: string;
-  codigo: string;
-  cantidad: number;
-  iniciadoEn: string;
-  revision: number;
-  vigenteDesde: string;
-  vigenteHasta: string;
-  motivo: string;
-  fecha: string;
-  ubicacionOrigenId: string;
-  mezclarOrigen: boolean;
-  destinos: {
-    ubicacionId: string;
-    cantidad: number;
-    procedencias?: { porcionId: string; cantidad: number }[];
-  }[];
-};
-async function sendCommand(
-  call: <T>(name: string, body: Record<string, unknown>) => Promise<T>,
-  operation: string,
-  data: Record<string, unknown>,
-) {
-  const p = data.payload as Payload;
-  const common = {
-    command_id: data.command_id ?? p?.id,
-    expected_revision: data.expected_revision ?? p?.revision,
-  };
-  if (operation === "confirm_change")
-    return call("confirm_proposal", {
-      ...common,
-      location_id: data.location_id,
-      proposal_id: data.proposal_id,
-    });
-  if (operation === "finish_manual")
-    return call("finish_manual", {
-      ...common,
-      location_id: data.location_id,
-      manual_id: data.manual_id,
-      reason: "Finalizada desde Home Assistant",
-    });
-  if (operation === "set_manual" || operation === "update_manual")
-    return call(operation === "set_manual" ? "schedule_manual" : "replace_manual", {
-      ...common,
-      location_id: data.location_id,
-      ...(operation === "update_manual" ? { manual_id: data.manual_id } : {}),
-      limits: limits(p),
-      starts_at: Date.parse(p.vigenteDesde),
-      ends_at: Date.parse(p.vigenteHasta),
-      reason: p.motivo,
-    });
-  if (operation === "create_lot") {
-    const receipt = await call("create_lot", {
-      ...common,
-      code: p.codigo,
-      quantity: p.cantidad,
-      started_on: p.iniciadoEn,
-    });
-    return { receipt, lote: { codigo: p.codigo } };
+  confirmProposal(data: Command & { location_id: string; proposal_id: string }) {
+    return this.command("confirm_proposal", data);
   }
-  if (operation === "register_movement" || operation === "update_movement")
-    return call(operation === "register_movement" ? "create_movement" : "correct_movement", {
-      ...common,
-      lot_id: data.lot_id,
-      ...(operation === "update_movement"
-        ? { movement_id: data.movement_id, reason: data.reason }
-        : {}),
-      occurred_on: p.fecha,
-      source_location_id: p.ubicacionOrigenId,
-      mix_sources: p.mezclarOrigen,
-      destinations: p.destinos.map((d) => ({
-        locationId: d.ubicacionId,
-        quantity: d.cantidad,
-        ...(d.procedencias
-          ? {
-              contributions: d.procedencias.map((c) => ({
-                portionId: c.porcionId,
-                quantity: c.cantidad,
-              })),
-            }
-          : {}),
-      })),
-    });
-  throw new Error("Operación no admitida por la integración nueva.");
+  finishManual(data: Command & { location_id: string; manual_id: string; reason: string }) {
+    return this.command("finish_manual", data);
+  }
+  scheduleManual(data: Command & ScheduleManual) {
+    return this.command("schedule_manual", data);
+  }
+  replaceManual(data: Command & ReplaceManual) {
+    return this.command("replace_manual", data);
+  }
+  createLot(data: Command & CreateLot) {
+    return this.command("create_lot", data);
+  }
+  createMovement(data: Command & CreateMovement) {
+    return this.command("create_movement", data);
+  }
+  correctMovement(data: Command & CorrectMovement) {
+    return this.command("correct_movement", data);
+  }
 }

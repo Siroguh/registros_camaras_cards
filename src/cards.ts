@@ -1,6 +1,27 @@
 import styles from "./style.css?inline";
-import { request, entries } from "./client";
+import { NativeClient, entries } from "./client";
+import type {
+  Hass,
+  Entry,
+  Limits,
+  Chamber,
+  Location,
+  Snapshot,
+  Lot,
+  Manual,
+  MovementOptions,
+  MovementHistory,
+  Movement,
+  Destination,
+  CreateLot,
+  ScheduleManual,
+  ReplaceManual,
+  CreateMovement,
+  CorrectMovement,
+  CommandReceipt,
+} from "./client";
 import { ReviewedCommand } from "./command";
+import { isCorrected, locationName, requireCorrectionProvenance } from "./presentation";
 
 type Config = {
   type: string;
@@ -10,89 +31,23 @@ type Config = {
   temperature_entity?: string;
   humidity_entity?: string;
 };
-type State = { state: string; attributes: Record<string, unknown> };
-export type Hass = {
-  callWS<T>(message: Record<string, unknown>): Promise<T>;
-  states: Record<string, State>;
-  user?: { is_admin: boolean };
-  themes?: { darkMode: boolean };
-  locale?: { language: string };
-};
-export type Entry = { id: string; title: string; ready: boolean };
-export type Ranges = {
-  temperaturaMin: number;
-  temperaturaMax: number;
-  humedadMin: number;
-  humedadMax: number;
-};
-export type Camera = {
-  revision: number;
-  manual: Manual | null;
-  ubicacionId: string;
-  nombre: string;
-  estado: string;
-  origen: string;
-  consigna: Ranges | null;
-  manualHasta: string | null;
-  consignaId: string | null;
-  lotes: { codigo: string; cantidad: number }[];
-  pendiente: { id: string; propuesta: Ranges | null; motivo: string; detectadoEn: string } | null;
-};
-export type Snapshot = {
-  revision: number;
-  camaras: Camera[];
-  ubicaciones: { id: string; nombre: string }[];
-};
-export type Lot = { id: string; codigo: string; zonaHoraria: string; revision: number };
-type Portion = {
-  id: string;
-  ubicacionId: string;
-  restante: number;
-  fecha: string;
-  precision: string;
-  orden: number;
-};
-export type Options = { lote: Lot; fecha: string; porciones: Portion[] };
-export type Manual = Ranges & {
-  id: string;
-  revision: number;
-  zonaHoraria: string;
-  vigenteDesde: string;
-  vigenteHasta: string;
-  motivo: string | null;
-};
-type Destination = {
-  ubicacionId: string;
-  cantidad: number;
-  procedencias?: { porcionId: string; cantidad: number }[];
-};
-type Movement = {
-  id: string;
-  orden: number;
-  fecha: string;
-  ubicacionOrigenId: string | null;
-  destinos: Destination[];
-  mezclarOrigen?: boolean;
-  corregidoEn: string | null;
-};
-export type History = { lote: Lot; movimientos: Movement[] };
+type Camera = { location: Location; chamber: Chamber | undefined; revision: number };
 
 const inputClass =
   "w-full min-w-0 border border-solid border-ha-control-border bg-ha-input px-3 py-2 text-ha-text focus:outline-2 focus:outline-ha-text disabled:opacity-50";
 const buttonClass =
   "border border-solid border-ha-control-border bg-ha-button px-3 py-2 text-ha-text hover:bg-ha-hover focus:outline-2 focus:outline-ha-text disabled:opacity-50 disabled:cursor-not-allowed";
-const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const localNow = () => {
   const d = new Date();
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 };
-const localTime = (value: string) => {
+const localTime = (value: number) => {
   const date = new Date(value);
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 };
-const ranges = (r: Ranges | null) =>
+const ranges = (r: Limits | null) =>
   r
-    ? `${r.temperaturaMin}–${r.temperaturaMax} °C · ${r.humedadMin}–${r.humedadMax} %`
+    ? `${r.temperature.min}–${r.temperature.max} °C · ${r.humidity.min}–${r.humidity.max} %`
     : "Sin consigna";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
@@ -115,6 +70,15 @@ function field(label: string, type = "text", value = "", required = true) {
   input.value = value;
   input.required = required;
   wrapper.append(input);
+  return { wrapper, input };
+}
+function notesField(value: string) {
+  const wrapper = el("label", "", "grid min-w-0 gap-1.5 text-sm");
+  const input = el("textarea", "", inputClass);
+  input.value = value;
+  input.rows = 2;
+  input.maxLength = 2000;
+  wrapper.append(el("span", "Notas"), input);
   return { wrapper, input };
 }
 function select(
@@ -198,7 +162,11 @@ abstract class BaseCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this.shadowRoot!.addEventListener("keydown", (event) => {
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement)
+      if (
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLSelectElement ||
+        event.target instanceof HTMLTextAreaElement
+      )
         event.stopPropagation();
     });
     this.shadowRoot!.addEventListener("focusin", this.viewportChanged);
@@ -227,7 +195,7 @@ abstract class BaseCard extends HTMLElement {
     );
     this.shadowRoot!.addEventListener("input", (event) => {
       const target = event.target as HTMLInputElement;
-      if (!target.matches("input,select")) return;
+      if (!target.matches("input,select,textarea")) return;
       target.removeAttribute("aria-invalid");
       target.removeAttribute("aria-describedby");
       target.parentElement?.querySelector("[data-field-error]")?.remove();
@@ -401,7 +369,7 @@ abstract class BaseCard extends HTMLElement {
         !this.busy &&
         this.isConnected &&
         !document.hidden &&
-        !this.shadowRoot!.querySelector("dialog[open]")
+        !this.shadowRoot!.querySelector('dialog[open],[data-frozen="true"]')
       )
         void this.refresh(true);
     }, 60_000);
@@ -417,19 +385,41 @@ abstract class BaseCard extends HTMLElement {
       return;
     }
     void this.run(async () => {
-      this.snapshot = await this.request<Snapshot>("snapshot");
+      this.snapshot = await this.api.getSnapshot();
       await this.render();
       this.rendered = true;
     });
     this.watch();
   }
-  protected async request<T>(operation: string, data: Record<string, unknown> = {}): Promise<T> {
+  protected get api() {
     if (!this.ha || !this.config.entry_id) throw new Error("Conexión sin configurar.");
     const generation = this.generation;
-    const result = await request<T>(this.ha, this.config.entry_id, operation, data);
-    if (generation !== this.generation)
-      throw new Error("La configuración ha cambiado. Actualiza la tarjeta.");
-    return result;
+    return new NativeClient(this.ha, this.config.entry_id, () => {
+      if (generation !== this.generation)
+        throw new Error("La configuración ha cambiado. Actualiza la tarjeta.");
+    });
+  }
+  protected freeze(scope: ParentNode, frozen: boolean) {
+    scope
+      .querySelectorAll<
+        HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement
+      >('input,select,textarea,button:not([type="submit"])')
+      .forEach((node) => {
+        node.dataset.frozen = String(frozen);
+        if (frozen) node.disabled = true;
+      });
+  }
+  protected async afterAccepted(refresh: () => void | Promise<void>) {
+    try {
+      await refresh();
+    } catch (error) {
+      this.actions.replaceChildren(
+        button("Actualizar", () => this.run(() => this.afterAccepted(refresh))),
+      );
+      throw new Error(
+        `Operación aceptada. No se pudo actualizar la vista: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
   protected message(text: string) {
     const scope = text
@@ -448,8 +438,8 @@ abstract class BaseCard extends HTMLElement {
     this.message("Procesando…");
     const previous = [
       ...this.shadowRoot!.querySelectorAll<
-        HTMLButtonElement | HTMLInputElement | HTMLSelectElement
-      >("button,input,select"),
+        HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
+      >("button,input,select,textarea"),
     ].map((n) => [n, n.disabled] as const);
     previous.forEach(([n]) => (n.disabled = true));
     try {
@@ -464,7 +454,10 @@ abstract class BaseCard extends HTMLElement {
     } finally {
       this.busy = false;
       this.actionOrigin = null;
-      previous.forEach(([n, disabled]) => (n.disabled = disabled));
+      previous.forEach(
+        ([n, disabled]) =>
+          (n.disabled = n.dataset.frozen === undefined ? disabled : n.dataset.frozen === "true"),
+      );
       if (focused?.isConnected && !this.shadowRoot!.querySelector("dialog[open]"))
         focused.focus({ preventScroll: true });
       this.viewportChanged();
@@ -472,13 +465,14 @@ abstract class BaseCard extends HTMLElement {
     }
   }
   protected async refresh(quiet = false) {
+    if (quiet && this.shadowRoot!.querySelector('[data-frozen="true"]')) return;
     if (quiet && this.rendered) {
       if (this.refreshing) return;
       this.refreshing = true;
       const generation = this.generation;
       const activity = this.activity;
       try {
-        const snapshot = await this.request<Snapshot>("snapshot");
+        const snapshot = await this.api.getSnapshot();
         if (
           !this.busy &&
           this.isConnected &&
@@ -504,7 +498,7 @@ abstract class BaseCard extends HTMLElement {
       return;
     }
     await this.run(async () => {
-      this.snapshot = await this.request<Snapshot>("snapshot");
+      this.snapshot = await this.api.getSnapshot();
       if (!this.rendered) {
         await this.render();
         this.rendered = true;
@@ -515,6 +509,18 @@ abstract class BaseCard extends HTMLElement {
   protected updateMeasurements() {}
   protected abstract defaultTitle(): string;
   protected abstract render(): void | Promise<void>;
+  private restoreDialogFocus(origin: HTMLElement | null) {
+    const replacement = origin?.id
+      ? this.shadowRoot!.getElementById(origin.id)
+      : origin?.matches("button")
+        ? [...this.actions.querySelectorAll("button")].find(
+            (node) => node.textContent === origin.textContent && !node.disabled && !node.hidden,
+          )
+        : undefined;
+    const target =
+      origin?.isConnected && !origin.matches(":disabled") ? origin : (replacement ?? this.body);
+    if (target.isConnected) target.focus({ preventScroll: true });
+  }
   protected dialog(title: string) {
     const origin = (this.shadowRoot!.activeElement as HTMLElement | null) ?? this.actionOrigin;
     const dialog = el(
@@ -545,15 +551,15 @@ abstract class BaseCard extends HTMLElement {
       ),
     );
     dialog.addEventListener("cancel", (event) => {
-      if (this.busy) event.preventDefault();
+      if (this.busy || dialog.querySelector('[data-frozen="true"]')) event.preventDefault();
     });
     dialog.onclose = () => {
       dialog.remove();
-      origin?.focus({ preventScroll: true });
+      this.restoreDialogFocus(origin);
     };
     this.shadowRoot!.append(dialog);
     this.viewportChanged();
-    return { dialog, form };
+    return { dialog, form, restoreFocus: () => this.restoreDialogFocus(origin) };
   }
 }
 
@@ -566,7 +572,16 @@ class CameraCard extends BaseCard {
     return "Cámara";
   }
   private camera() {
-    return this.snapshot?.camaras.find((c) => c.ubicacionId === this.config.location_id);
+    const location = this.snapshot?.locations.find(
+      (l) => l.id === this.config.location_id && !l.archived && l.kind !== "terminal",
+    );
+    return location && this.snapshot
+      ? {
+          location,
+          chamber: this.snapshot.chambers.find((c) => c.locationId === location.id),
+          revision: this.snapshot.revision,
+        }
+      : undefined;
   }
   protected refreshed() {
     if (
@@ -614,11 +629,12 @@ class CameraCard extends BaseCard {
     this.readings.replaceChildren();
     const camera = this.camera();
     this.renderedCamera = JSON.stringify(camera);
-    this.heading.textContent = this.config.title || camera?.nombre || this.defaultTitle();
+    this.heading.textContent = this.config.title || camera?.location.name || this.defaultTitle();
     if (!camera) {
       this.body.append(el("p", "Cámara sin configurar."));
       return;
     }
+    const chamber = camera.chamber;
     const readings = el("div", "", "grid grid-cols-2 gap-3");
     for (const [key, label] of [
       ["temperature", "Temperatura"],
@@ -633,66 +649,68 @@ class CameraCard extends BaseCard {
     this.readings.append(readings);
     this.readings.hidden = false;
     this.body.append(
-      el("p", camera.consigna ? `Consigna: ${ranges(camera.consigna)}` : "Sin consigna"),
+      el("p", chamber?.effective ? `Consigna: ${ranges(chamber.effective)}` : "Sin consigna"),
     );
     const reasons: Record<string, string> = {
       conflict: "Conflicto de planes: los lotes tienen rangos incompatibles.",
       no_plan: "Hay lotes sin un plan asignado.",
       no_phase: "El plan no tiene una fase aplicable a esta cámara y fecha.",
     };
-    const reason = reasons[camera.estado];
+    const reason = reasons[chamber?.status ?? "empty"];
     if (reason) {
       const message = el("p", reason, "text-sm text-ha-secondary");
-      message.setAttribute("role", camera.estado === "conflict" ? "alert" : "status");
+      message.setAttribute("role", chamber?.status === "conflict" ? "alert" : "status");
       this.body.append(message);
     }
-    if (camera.origen === "automatica_confirmada")
+    if (!chamber?.manual && chamber?.automatic)
       this.body.append(el("p", "Automática", "text-sm text-ha-secondary"));
-    if (camera.manualHasta)
+    if (chamber?.manual)
       this.body.append(
         el(
           "p",
-          `Manual hasta ${new Date(camera.manualHasta).toLocaleString(this.ha?.locale?.language, { dateStyle: "short", timeStyle: "short" })}`,
+          `Manual hasta ${new Date(chamber.manual.endsAt).toLocaleString(this.ha?.locale?.language, { dateStyle: "short", timeStyle: "short" })}`,
         ),
       );
-    if (camera.pendiente) {
+    if (chamber?.proposal) {
       this.body.append(
         el(
           "p",
-          `Pendiente: ${ranges(camera.pendiente.propuesta)}`,
+          `Pendiente: ${ranges(chamber.proposal.limits)}`,
           "border-t border-solid border-ha-border pt-3",
         ),
       );
       this.actions.append(button("Revisar", () => this.confirm(camera)));
     }
-    if (camera.manualHasta) {
+    if (chamber?.manual) {
       const actions = el("div", "", "flex flex-wrap gap-2");
       actions.append(
-        button("Editar manual", () =>
-          this.run(async () => this.manual(camera, await this.currentManual(camera))),
-        ),
-        button("Finalizar manual", () =>
-          this.run(async () => this.finishManual(camera, await this.currentManual(camera))),
-        ),
+        button("Editar manual", () => this.manual(camera, chamber.manual!)),
+        button("Finalizar manual", () => this.finishManual(camera, chamber.manual!)),
       );
       this.actions.append(actions);
     } else this.actions.append(button("Consigna manual", () => this.manual(camera)));
     this.actions.append(button("Actualizar", () => this.refresh()));
     const lots = el("details");
-    lots.append(el("summary", `Lotes (${camera.lotes.length})`, "cursor-pointer"));
+    const occupants = chamber ? chamber.occupants : [];
+    lots.append(el("summary", `Lotes (${occupants.length})`, "cursor-pointer"));
     const list = el("ul", "", "mt-2 grid gap-2");
-    for (const lot of camera.lotes) list.append(el("li", `${lot.codigo} · ${lot.cantidad} ud`));
+    for (const lot of occupants)
+      list.append(
+        el("li", `${this.snapshot!.lotCodes[lot.lotId] ?? lot.lotId} · ${lot.quantity} ud`),
+      );
     lots.append(list);
     this.body.append(lots);
     this.updateMeasurements();
   }
   private confirm(camera: Camera) {
-    const commandId = crypto.randomUUID();
-    const pending = camera.pendiente!;
-    const { dialog, form } = this.dialog("Cambio de consigna");
+    const command = new ReviewedCommand<{ location_id: string; proposal_id: string }>(
+      camera.revision,
+    );
+    const pending = camera.chamber!.proposal!;
+    const { dialog, form, restoreFocus } = this.dialog("Cambio de consigna");
     form.append(
-      el("p", `Actual: ${ranges(camera.consigna)}`),
-      el("p", `Propuesta: ${ranges(pending.propuesta)}`),
+      el("p", `Actual: ${ranges(camera.chamber!.effective)}`),
+      el("p", `Propuesta: ${ranges(pending.limits)}`),
     );
     const submit = button("Confirmar", () => {});
     submit.type = "submit";
@@ -700,94 +718,117 @@ class CameraCard extends BaseCard {
     form.onsubmit = (event) => {
       event.preventDefault();
       void this.run(async () => {
-        await this.request("confirm_change", {
-          command_id: commandId,
-          expected_revision: camera.revision,
-          location_id: camera.ubicacionId,
-          proposal_id: pending.id,
-        });
+        try {
+          await command.send(
+            { location_id: camera.location.id, proposal_id: pending.id },
+            ({ payload, ...envelope }) => this.api.confirmProposal({ ...envelope, ...payload }),
+          );
+        } finally {
+          this.freeze(dialog, command.uncertain);
+        }
         dialog.close();
-        this.snapshot = await this.request<Snapshot>("snapshot");
-        this.render();
+        await this.afterAccepted(async () => {
+          this.snapshot = await this.api.getSnapshot();
+          this.render();
+          restoreFocus();
+        });
       });
     };
     dialog.showModal();
   }
-  private async currentManual(camera: Camera) {
-    if (!camera.manual || camera.manual.id !== camera.consignaId)
-      throw new Error("La consigna ha cambiado. Actualiza la tarjeta.");
-    return camera.manual;
-  }
   private finishManual(camera: Camera, manual: Manual) {
-    const commandId = crypto.randomUUID();
-    const { dialog, form } = this.dialog("Finalizar manual");
-    form.append(el("p", ranges(manual)));
+    const command = new ReviewedCommand<{ location_id: string; manual_id: string; reason: string }>(
+      camera.revision,
+    );
+    const { dialog, form, restoreFocus } = this.dialog("Finalizar manual");
+    form.append(el("p", ranges(manual.limits)));
     const submit = button("Confirmar", () => {});
     submit.type = "submit";
     this.dockSubmit(form, submit);
     form.onsubmit = (event) => {
       event.preventDefault();
       void this.run(async () => {
-        await this.request("finish_manual", {
-          command_id: commandId,
-          expected_revision: camera.revision,
-          location_id: camera.ubicacionId,
-          manual_id: manual.id,
-          payload: { revision: manual.revision },
-        });
+        try {
+          await command.send(
+            {
+              location_id: camera.location.id,
+              manual_id: manual.id,
+              reason: "Finalizada desde Home Assistant",
+            },
+            ({ payload, ...envelope }) => this.api.finishManual({ ...envelope, ...payload }),
+          );
+        } finally {
+          this.freeze(dialog, command.uncertain);
+        }
         dialog.close();
-        this.snapshot = await this.request<Snapshot>("snapshot");
-        this.render();
+        await this.afterAccepted(async () => {
+          this.snapshot = await this.api.getSnapshot();
+          this.render();
+          restoreFocus();
+        });
       });
     };
     dialog.showModal();
   }
   private manual(camera: Camera, existing?: Manual) {
-    const commandId = crypto.randomUUID();
-    const { dialog, form } = this.dialog("Consigna manual");
-    const id = existing?.id ?? crypto.randomUUID();
-    const startValue = existing ? localTime(existing.vigenteDesde) : localNow();
-    const endValue = existing ? localTime(existing.vigenteHasta) : "";
+    const command = new ReviewedCommand<ScheduleManual | ReplaceManual>(camera.revision);
+    const { dialog, form, restoreFocus } = this.dialog("Consigna manual");
+    const startValue = localNow();
+    const endValue = existing ? localTime(existing.endsAt) : "";
     const start = field("Desde", "datetime-local", startValue);
-    start.input.readOnly = Boolean(existing);
     const end = field("Hasta", "datetime-local", endValue);
-    form.append(start.wrapper, end.wrapper);
+    if (existing) form.append(el("p", "La sustitución empieza al aceptarla el servidor."));
+    else form.append(start.wrapper);
+    form.append(end.wrapper);
     const values = new Map<string, HTMLInputElement>();
-    for (const [key, label] of [
-      ["temperaturaMin", "Temperatura mínima (°C)"],
-      ["temperaturaMax", "Temperatura máxima (°C)"],
-      ["humedadMin", "Humedad mínima (%)"],
-      ["humedadMax", "Humedad máxima (%)"],
+    for (const [metric, bound, label] of [
+      ["temperature", "min", "Temperatura mínima (°C)"],
+      ["temperature", "max", "Temperatura máxima (°C)"],
+      ["humidity", "min", "Humedad mínima (%)"],
+      ["humidity", "max", "Humedad máxima (%)"],
     ] as const) {
-      const item = field(label, "number", String((existing ?? camera.consigna)?.[key] ?? ""));
+      const item = field(
+        label,
+        "number",
+        String((existing?.limits ?? camera.chamber?.effective)?.[metric][bound] ?? ""),
+      );
       item.input.step = "any";
-      if (key.startsWith("humedad")) {
+      if (metric === "humidity") {
         item.input.min = "0";
         item.input.max = "100";
       }
-      values.set(key, item.input);
+      values.set(`${metric}.${bound}`, item.input);
       form.append(item.wrapper);
     }
-    const reason = field("Motivo", "text", existing?.motivo ?? "", false);
-    reason.input.maxLength = 2000;
+    const reason = field("Motivo", "text", existing?.reason ?? "");
+    reason.input.maxLength = 4000;
     form.append(reason.wrapper);
     const submit = button("Guardar", () => {});
     submit.type = "submit";
     this.dockSubmit(form, submit);
     const intervalInstants = () => ({
-      desde: Date.parse(existing ? existing.vigenteDesde : start.input.value),
-      hasta: Date.parse(
-        existing && end.input.value === endValue ? existing.vigenteHasta : end.input.value,
-      ),
+      startsAt: existing ? Date.now() : Date.parse(start.input.value),
+      endsAt:
+        existing && end.input.value === endValue ? existing.endsAt : Date.parse(end.input.value),
     });
     const validate = () => {
       const interval = intervalInstants();
-      end.input.setCustomValidity(
-        interval.hasta <= interval.desde ? "El fin debe ser posterior al inicio." : "",
+      start.input.setCustomValidity(
+        Number.isSafeInteger(interval.startsAt) && interval.startsAt >= 0
+          ? ""
+          : "Indica una fecha de inicio válida.",
       );
-      for (const prefix of ["temperatura", "humedad"]) {
-        const min = values.get(`${prefix}Min`)!;
-        const max = values.get(`${prefix}Max`)!;
+      end.input.setCustomValidity(
+        !Number.isSafeInteger(interval.endsAt) || interval.endsAt < 0
+          ? "Indica una fecha de fin válida."
+          : interval.endsAt <= interval.startsAt
+            ? "El fin debe ser posterior al inicio."
+            : "",
+      );
+      reason.input.setCustomValidity(reason.input.value.trim() ? "" : "Indica un motivo.");
+      for (const prefix of ["temperature", "humidity"]) {
+        const min = values.get(`${prefix}.min`)!;
+        const max = values.get(`${prefix}.max`)!;
         max.setCustomValidity(
           min.value !== "" && max.value !== "" && Number(max.value) < Number(min.value)
             ? "El máximo debe ser igual o mayor que el mínimo."
@@ -798,29 +839,70 @@ class CameraCard extends BaseCard {
     form.addEventListener("input", validate);
     form.onsubmit = (event) => {
       event.preventDefault();
+      if (!command.uncertain) {
+        validate();
+        if (!form.reportValidity()) return;
+      }
       const interval = intervalInstants();
-      const payload = {
-        id,
-        revision: existing?.revision ?? 0,
-        zonaHoraria: existing?.zonaHoraria ?? zone(),
-        vigenteDesde: new Date(interval.desde).toISOString(),
-        vigenteHasta: new Date(interval.hasta).toISOString(),
-        motivo: reason.input.value,
-        ...Object.fromEntries([...values].map(([key, input]) => [key, Number(input.value)])),
+      const payload: ScheduleManual | ReplaceManual = {
+        location_id: camera.location.id,
+        ...(existing ? { manual_id: existing.id } : {}),
+        starts_at: interval.startsAt,
+        ends_at: interval.endsAt,
+        reason: reason.input.value.trim(),
+        limits: {
+          temperature: {
+            min: Number(values.get("temperature.min")!.value),
+            max: Number(values.get("temperature.max")!.value),
+          },
+          humidity: {
+            min: Number(values.get("humidity.min")!.value),
+            max: Number(values.get("humidity.max")!.value),
+          },
+        },
       };
       void this.run(async () => {
-        await this.request(existing ? "update_manual" : "set_manual", {
-          command_id: commandId,
-          expected_revision: camera.revision,
-          location_id: camera.ubicacionId,
-          manual_id: id,
-          payload,
-        });
+        try {
+          await command.send(payload, ({ payload, ...envelope }) =>
+            "manual_id" in payload
+              ? this.api.replaceManual({ ...envelope, ...payload })
+              : this.api.scheduleManual({ ...envelope, ...payload }),
+          );
+        } finally {
+          this.freeze(dialog, command.uncertain);
+        }
         dialog.close();
-        this.snapshot = await this.request<Snapshot>("snapshot");
-        this.render();
+        await this.afterAccepted(async () => {
+          this.snapshot = await this.api.getSnapshot();
+          this.render();
+          restoreFocus();
+        });
       });
     };
+    dialog.querySelector("[data-dialog-actions]")!.append(
+      button("Actualizar revisión", () =>
+        this.run(async () => {
+          command.assertEditable();
+          const snapshot = await this.api.getSnapshot();
+          const chamber = snapshot.chambers.find((c) => c.locationId === camera.location.id);
+          const location = snapshot.locations.find((l) => l.id === camera.location.id);
+          if (
+            JSON.stringify(chamber) !== JSON.stringify(camera.chamber) ||
+            JSON.stringify(location) !== JSON.stringify(camera.location)
+          ) {
+            this.snapshot = snapshot;
+            dialog.close();
+            this.render();
+            restoreFocus();
+            throw new Error(
+              "La cámara ha cambiado. Abre de nuevo la consigna y revisa sus valores.",
+            );
+          }
+          command.review(snapshot.revision);
+          this.snapshot = snapshot;
+        }),
+      ),
+    );
     dialog.showModal();
   }
 }
@@ -836,7 +918,7 @@ class LotCard extends BaseCard {
     this.body.replaceChildren();
     this.actions.replaceChildren();
     const form = el("form", "", "grid gap-4");
-    const command = new ReviewedCommand<Record<string, unknown>>(this.snapshot!.revision);
+    const command = new ReviewedCommand<CreateLot, CommandReceipt>(this.snapshot!.revision);
     const code = field("Código del lote");
     code.input.maxLength = 200;
     const quantity = field("Cantidad (ud)", "number");
@@ -847,11 +929,9 @@ class LotCard extends BaseCard {
     const submit = button("Crear", () => {});
     const review = button("Actualizar revisión", () =>
       this.run(async () => {
-        if (command.uncertain)
-          throw new Error("Resultado incierto: reintenta Crear para recuperar el recibo original.");
-        this.snapshot = await this.request<Snapshot>("snapshot");
+        command.assertEditable();
+        this.snapshot = await this.api.getSnapshot();
         command.review(this.snapshot.revision);
-        for (const input of [code.input, quantity.input, start.input]) input.readOnly = false;
       }),
     );
     submit.type = "submit";
@@ -859,28 +939,24 @@ class LotCard extends BaseCard {
     form.onsubmit = (event) => {
       event.preventDefault();
       const payload = {
-        codigo: code.input.value,
-        cantidad: Number(quantity.input.value),
-        iniciadoEn: start.input.value,
-        zonaHoraria: zone(),
+        code: code.input.value.trim(),
+        quantity: Number(quantity.input.value),
+        started_on: start.input.value,
       };
       void this.run(async () => {
-        let result: { lote: Lot };
         try {
-          result = await command.send(payload, (data) =>
-            this.request<{ lote: Lot }>("create_lot", data),
+          await command.send(payload, ({ payload, ...envelope }) =>
+            this.api.createLot({ ...envelope, ...payload }),
           );
-        } catch (error) {
-          for (const input of [code.input, quantity.input, start.input])
-            input.readOnly = command.uncertain;
-          throw error;
+        } finally {
+          this.freeze(this.shadowRoot!, command.uncertain);
         }
         this.actions.replaceChildren();
         this.body.replaceChildren(
-          el("p", `${result.lote.codigo} · Creado`, "font-semibold"),
+          el("p", "Lote creado", "font-semibold"),
           button("Nuevo", () =>
             this.run(async () => {
-              this.snapshot = await this.request<Snapshot>("snapshot");
+              this.snapshot = await this.api.getSnapshot();
               this.render();
             }),
           ),
@@ -902,7 +978,6 @@ class MovementCard extends BaseCard {
   }
   private lots: Lot[] = [];
   private nextBefore: number | null = null;
-  private options?: Options;
   private sequence = 0;
   private searchTimer?: ReturnType<typeof setTimeout>;
   disconnectedCallback() {
@@ -917,19 +992,33 @@ class MovementCard extends BaseCard {
     const date = field("Fecha", "date", localNow().slice(0, 10));
     const rest = el("div", "", "grid gap-4");
     const history = el("div", "", "grid gap-3");
+    let command: ReviewedCommand<CreateMovement | CorrectMovement, CommandReceipt> | undefined;
+    let reviewedSelection: { lotId: string; occurredOn: string } | undefined;
     const more = button("Más", () => this.run(() => loadLots(false)));
     const loadLots = async (reset = true) => {
+      command?.assertEditable();
       const sequence = ++this.sequence;
-      const result = await this.request<{ lotes: Lot[]; nextBefore: number | null }>("lots", {
-        search: search.input.value,
+      const query = search.input.value.trim();
+      const result = await this.api.getLots({
+        search: query,
         ...(reset || this.nextBefore === null ? {} : { before: this.nextBefore }),
       });
       if (sequence !== this.sequence) return;
-      this.lots = reset ? result.lotes : [...this.lots, ...result.lotes];
+      // Initial render mounts these controls inside an already-running task.
+      // A debounce may fire while it is busy: reconcile the latest query before
+      // publishing results, rather than dropping that input or showing stale lots.
+      if (query !== search.input.value.trim()) {
+        clearTimeout(this.searchTimer);
+        await loadLots();
+        return;
+      }
+      this.lots = reset
+        ? result.items.map((item) => item.lot)
+        : [...this.lots, ...result.items.map((item) => item.lot)];
       const selected = lot.input.value;
       const options = select(
         "Lote",
-        this.lots.map((l) => ({ value: l.id, label: l.codigo })),
+        this.lots.map((l) => ({ value: l.id, label: l.code })),
         selected,
       );
       lot.input.replaceChildren(...Array.from(options.input.children));
@@ -938,24 +1027,41 @@ class MovementCard extends BaseCard {
       more.hidden = result.nextBefore === null;
     };
     const loadSelected = async (preserve = false) => {
+      command?.assertEditable();
       const scroll = this.body.scrollTop;
       const expanded = preserve && Boolean(history.querySelector("details")?.open);
       const count = preserve ? Number(history.querySelector("details")?.dataset.count ?? 10) : 10;
+      if (!lot.input.value || !date.input.value) {
+        command = undefined;
+        reviewedSelection = undefined;
+        rest.replaceChildren();
+        history.replaceChildren();
+        this.actions.replaceChildren();
+        return;
+      }
+      const selection = { lotId: lot.input.value, occurredOn: date.input.value };
+      const [options, movements] = await Promise.all([
+        this.api.getMovementOptions({
+          lot_id: selection.lotId,
+          occurred_on: selection.occurredOn,
+        }),
+        this.api.getMovementHistory(selection.lotId),
+      ]).catch((error: unknown) => {
+        // Keep the visible date/lot paired with the draft whose stock was reviewed.
+        if (reviewedSelection) {
+          lot.input.value = reviewedSelection.lotId;
+          date.input.value = reviewedSelection.occurredOn;
+        } else {
+          this.actions.replaceChildren(button("Reintentar", () => this.run(loadSelected)));
+        }
+        throw error;
+      });
+      reviewedSelection = selection;
       rest.replaceChildren();
       history.replaceChildren();
       this.actions.replaceChildren();
-      this.options = undefined;
-      if (!lot.input.value || !date.input.value) return;
-      const [options, movements] = await Promise.all([
-        this.request<Options>("movement_options", {
-          lot_id: lot.input.value,
-          date: date.input.value,
-        }),
-        this.request<History>("movements", { lot_id: lot.input.value }),
-      ]);
-      this.options = options;
       const reload = () => loadSelected(true);
-      this.renderMovement(rest, options, undefined, reload);
+      command = this.renderMovement(rest, options, date.input.value, undefined, reload, reload);
       this.renderHistory(history, movements, reload, count);
       history.querySelector("details")!.open = expanded;
       this.body.scrollTop = preserve ? scroll : 0;
@@ -965,11 +1071,13 @@ class MovementCard extends BaseCard {
       clearTimeout(this.searchTimer);
       this.searchTimer = setTimeout(() => {
         void this.run(async () => {
+          command?.assertEditable();
+          command = undefined;
+          reviewedSelection = undefined;
           rest.replaceChildren();
           history.replaceChildren();
           this.actions.replaceChildren();
           lot.input.value = "";
-          this.options = undefined;
           await loadLots();
         });
       }, 300);
@@ -981,16 +1089,16 @@ class MovementCard extends BaseCard {
   }
   private renderHistory(
     container: HTMLElement,
-    history: History,
+    history: MovementHistory,
     reload: () => Promise<void>,
     visible = 10,
   ) {
     const details = el("details");
-    details.append(el("summary", `Movimientos (${history.movimientos.length})`, "cursor-pointer"));
+    const movements = history.operations.filter((movement) => !movement.annulled);
+    details.append(el("summary", `Movimientos (${movements.length})`, "cursor-pointer"));
     const list = el("div", "", "mt-3 grid gap-3");
-    const ordered = [...history.movimientos].reverse();
-    const name = (id: string | null) =>
-      this.snapshot?.ubicaciones.find((l) => l.id === id)?.nombre ?? "Entrada";
+    const ordered = [...movements].reverse();
+    const name = (id: string | null) => locationName(this.snapshot?.locations ?? [], id);
     let count = 0;
     const more = button("Más", () => append());
     const append = (size = 10) => {
@@ -1000,22 +1108,24 @@ class MovementCard extends BaseCard {
         row.append(
           el(
             "p",
-            `${movement.fecha} · #${movement.orden}${movement.corregidoEn ? " · Corregido" : ""}`,
+            `${movement.occurredOn} · #${movement.sequence}${isCorrected(movement) ? " · Corregido" : ""}`,
             "text-sm text-ha-secondary",
           ),
         );
-        for (const destination of movement.destinos)
+        for (const destination of movement.destinations)
           row.append(
             el(
               "p",
-              `${name(movement.ubicacionOrigenId)} → ${name(destination.ubicacionId)} · ${destination.cantidad} ud`,
+              `${name(movement.sourceLocationId)} → ${name(destination.locationId)} · ${destination.quantity} ud`,
             ),
           );
-        if (movement.orden !== 0)
+        if (movement.notes)
+          row.append(el("p", movement.notes, "text-sm text-ha-secondary whitespace-pre-wrap"));
+        if (movement.sourceLocationId !== null)
           row.append(
             Object.assign(
               button("Corregir", () =>
-                this.run(() => this.editMovement(history.lote.id, movement.id, reload)),
+                this.run(() => this.editMovement(history.lotId, movement.id, reload)),
               ),
               { id: `movement-${movement.id}` },
             ),
@@ -1032,34 +1142,63 @@ class MovementCard extends BaseCard {
     container.append(details);
   }
   private async editMovement(lotId: string, movementId: string, reload: () => Promise<void>) {
-    const history = await this.request<History>("movements", { lot_id: lotId });
-    const movement = history.movimientos.find((m) => m.id === movementId);
-    if (!movement || movement.orden === 0) throw new Error("Movimiento no disponible.");
+    const history = await this.api.getMovementHistory(lotId);
+    const movement = history.operations.find((m) => m.id === movementId && !m.annulled);
+    if (!movement || movement.sourceLocationId === null)
+      throw new Error("Movimiento no disponible.");
+    requireCorrectionProvenance(movement);
     const { dialog, form } = this.dialog("Corregir movimiento");
     // The movement editor owns its form; avoid nesting forms in the dialog.
     const content = el("div", "", "grid gap-4");
     form.replaceWith(content);
-    const date = field("Fecha", "date", movement.fecha);
+    const date = field("Fecha", "date", movement.occurredOn);
     const fields = el("div", "", "grid gap-4");
     content.append(date.wrapper, fields);
+    let command: ReviewedCommand<CreateMovement | CorrectMovement, CommandReceipt> | undefined;
+    let reviewedDate: string | undefined;
     const load = async () => {
+      command?.assertEditable();
+      if (!date.input.value) {
+        command = undefined;
+        reviewedDate = undefined;
+        fields.replaceChildren();
+        dialog.querySelector("[data-dialog-actions]")!.replaceChildren();
+        return;
+      }
+      let options: MovementOptions;
+      try {
+        options = await this.api.getMovementOptions({
+          lot_id: lotId,
+          occurred_on: date.input.value,
+          correcting: movementId,
+        });
+        // Never combine a fresh stock revision with an older edit draft.
+        const fresh = await this.api.getMovementHistory(lotId);
+        if (JSON.stringify(fresh.operations) !== JSON.stringify(history.operations))
+          throw new Error("El lote ha cambiado. Cierra y vuelve a corregir.");
+      } catch (error) {
+        if (reviewedDate !== undefined) date.input.value = reviewedDate;
+        else
+          dialog
+            .querySelector("[data-dialog-actions]")!
+            .replaceChildren(button("Reintentar", () => this.run(load)));
+        throw error;
+      }
       fields.replaceChildren();
       dialog.querySelector("[data-dialog-actions]")!.replaceChildren();
-      if (!date.input.value) return;
-      const options = await this.request<Options>("movement_options", {
-        lot_id: lotId,
-        date: date.input.value,
-        movement_id: movementId,
-      });
-      // Never combine a fresh stock revision with an older edit draft.
-      const fresh = await this.request<History>("movements", { lot_id: lotId });
-      if (JSON.stringify(fresh.movimientos) !== JSON.stringify(history.movimientos))
-        throw new Error("El lote ha cambiado. Cierra y vuelve a corregir.");
-      this.renderMovement(fields, options, movement, async () => {
-        dialog.close();
-        await reload();
-        this.shadowRoot!.getElementById(`movement-${movementId}`)?.focus({ preventScroll: true });
-      });
+      command = this.renderMovement(
+        fields,
+        options,
+        date.input.value,
+        movement,
+        async () => {
+          dialog.close();
+          await reload();
+          this.shadowRoot!.getElementById(`movement-${movementId}`)?.focus({ preventScroll: true });
+        },
+        load,
+      );
+      reviewedDate = date.input.value;
     };
     date.input.onchange = () => void this.run(load);
     try {
@@ -1072,55 +1211,79 @@ class MovementCard extends BaseCard {
   }
   private renderMovement(
     container: HTMLElement,
-    options: Options,
-    editing?: Movement,
-    saved?: () => Promise<void>,
+    options: MovementOptions,
+    occurredOn: string,
+    editing: Movement | undefined,
+    saved: () => Promise<void>,
+    review: () => Promise<void>,
   ) {
-    const name = (id: string) => this.snapshot?.ubicaciones.find((l) => l.id === id)?.nombre ?? id;
-    const sourceIds = [...new Set(options.porciones.map((p) => p.ubicacionId))];
+    const command = new ReviewedCommand<CreateMovement | CorrectMovement, CommandReceipt>(
+      options.expectedRevision,
+    );
+    const name = (id: string) => locationName(this.snapshot?.locations ?? [], id);
+    const sourceIds = [
+      ...new Set(
+        options.portions
+          .filter(
+            (p) =>
+              p.remaining > 0 &&
+              this.snapshot?.locations.some(
+                (location) => location.id === p.locationId && location.kind !== "terminal",
+              ),
+          )
+          .map((p) => p.locationId),
+      ),
+    ];
     if (!sourceIds.length) {
       container.append(el("p", "Sin existencias."));
-      return;
+      return command;
     }
     const source = select(
       "Origen",
       sourceIds.map((id) => ({ value: id, label: name(id) })),
-      editing?.ubicacionOrigenId ?? "",
+      editing?.sourceLocationId ?? "",
     );
     const content = el("div", "", "grid gap-4");
     container.append(source.wrapper, content);
+    const notes = notesField(editing?.notes ?? "");
+    const reason = editing ? field("Motivo de la corrección") : undefined;
+    if (reason) {
+      reason.input.maxLength = 2000;
+      reason.input.oninput = () =>
+        reason.input.setCustomValidity(reason.input.value.trim() ? "" : "Indica un motivo.");
+    }
     const renderSource = () => {
+      command.assertEditable();
       content.replaceChildren();
       const actions =
         container.closest("dialog")?.querySelector<HTMLElement>("[data-dialog-actions]") ??
         this.actions;
       actions.replaceChildren();
       if (!source.input.value) return;
-      const portions = options.porciones.filter((p) => p.ubicacionId === source.input.value);
-      const available = portions.reduce((sum, p) => sum + p.restante, 0);
-      const seed = editing?.ubicacionOrigenId === source.input.value ? editing : undefined;
+      const portions = options.portions.filter(
+        (p) => p.locationId === source.input.value && p.remaining > 0,
+      );
+      const available = portions.reduce((sum, p) => sum + p.remaining, 0);
+      const seed = editing?.sourceLocationId === source.input.value ? editing : undefined;
       const mode = select(
         "Tipo",
         [
           { value: "full", label: "Completo" },
           { value: "split", label: "Parcial / reparto" },
         ],
-        seed ? "split" : "full",
+        editing ? "split" : "full",
       );
       const form = el("form", "", "grid gap-4");
       const rows = el("div", "", "grid gap-4");
       const summary = el("p");
       const mixing = field("Mezcla física", "checkbox", "", false);
-      mixing.input.checked = seed?.mezclarOrigen ?? false;
+      mixing.input.checked = editing?.mixSources ?? false;
       const destinations: {
         node: HTMLElement;
         location: HTMLSelectElement;
         amount: HTMLInputElement;
         sources: Map<string, HTMLInputElement>;
       }[] = [];
-      const id = editing?.id ?? crypto.randomUUID();
-      const commandId = crypto.randomUUID();
-      const reason = field("Motivo de la corrección", "text", "", Boolean(editing));
       const updateSummary = () => {
         const total = destinations.reduce((sum, d) => sum + Number(d.amount.value), 0);
         summary.textContent = `Salida: ${total} ud · Restante: ${available - total} ud`;
@@ -1129,15 +1292,15 @@ class MovementCard extends BaseCard {
         const node = el("div", "", "grid min-w-0 gap-3 border border-solid border-ha-border p-3");
         const target = select(
           "Destino",
-          (this.snapshot?.ubicaciones ?? [])
-            .filter((l) => l.id !== source.input.value)
-            .map((l) => ({ value: l.id, label: l.nombre })),
-          initial?.ubicacionId,
+          (this.snapshot?.locations ?? [])
+            .filter((l) => !l.archived && l.id !== source.input.value)
+            .map((l) => ({ value: l.id, label: l.name })),
+          initial?.locationId,
         );
         const amount = field(
           "Cantidad",
           "number",
-          initial ? String(initial.cantidad) : mode.input.value === "full" ? String(available) : "",
+          initial ? String(initial.quantity) : mode.input.value === "full" ? String(available) : "",
         );
         amount.input.min = "1";
         amount.input.max = String(available);
@@ -1149,21 +1312,14 @@ class MovementCard extends BaseCard {
           node.append(el("p", "Procedencia", "text-sm text-ha-secondary"));
           for (const portion of portions) {
             const f = field(
-              `#${portion.orden} · ${portion.fecha} · ${portion.precision} · ${portion.restante} ud`,
+              `#${portion.sequence} · ${portion.occurredAt} · ${portion.precision} · ${portion.remaining} ud`,
               "number",
               String(
-                initial?.procedencias?.find((p) => p.porcionId === portion.id)?.cantidad ??
-                  (initial && !initial.procedencias?.length
-                    ? portions.length === 1
-                      ? initial.cantidad
-                      : initial.cantidad === available
-                        ? portion.restante
-                        : 0
-                    : 0),
+                initial?.contributions?.find((p) => p.portionId === portion.id)?.quantity ?? 0,
               ),
             );
             f.input.min = "0";
-            f.input.max = String(portion.restante);
+            f.input.max = String(portion.remaining);
             f.input.step = "1";
             sources.set(portion.id, f.input);
             node.append(f.wrapper);
@@ -1193,62 +1349,83 @@ class MovementCard extends BaseCard {
       });
       addButton.hidden = true;
       const reset = () => {
+        command.assertEditable();
         destinations.length = 0;
         rows.replaceChildren();
         addButton.hidden = mode.input.value === "full";
         mixing.wrapper.hidden = mode.input.value === "full";
         add();
       };
-      mode.input.onchange = reset;
-      mixing.input.onchange = reset;
+      mode.input.onchange = () => void this.run(async () => reset());
+      mixing.input.onchange = () => void this.run(async () => reset());
       const submit = button(editing ? "Guardar" : "Registrar", () => {});
       submit.type = "submit";
       form.append(mode.wrapper, mixing.wrapper, rows, addButton, summary);
-      if (editing) form.append(reason.wrapper);
+      form.append(notes.wrapper);
+      if (reason) form.append(reason.wrapper);
       content.append(form);
       this.dockSubmit(form, submit);
+      actions.append(
+        button("Actualizar revisión", () =>
+          this.run(async () => {
+            command.assertEditable();
+            await review();
+          }),
+        ),
+      );
       if (seed) {
         addButton.hidden = false;
-        for (const destination of seed.destinos) add(destination);
+        for (const destination of seed.destinations) add(destination);
       } else reset();
       form.onsubmit = (event) => {
         event.preventDefault();
-        const payload = {
-          id,
-          revision: options.lote.revision,
-          fecha: options.fecha,
-          ubicacionOrigenId: source.input.value,
-          mezclarOrigen: mixing.input.checked && mode.input.value === "split",
-          destinos: destinations.map((d) => ({
-            ubicacionId: d.location.value,
-            cantidad: Number(d.amount.value),
+        if (reason && !command.uncertain) {
+          reason.input.setCustomValidity(reason.input.value.trim() ? "" : "Indica un motivo.");
+          if (!form.reportValidity()) return;
+        }
+        const payload: CreateMovement | CorrectMovement = {
+          lot_id: options.lotId,
+          occurred_on: occurredOn,
+          source_location_id: source.input.value,
+          mix_sources: mixing.input.checked && mode.input.value === "split",
+          notes: notes.input.value.trim(),
+          ...(editing && reason
+            ? { movement_id: editing.id, reason: reason.input.value.trim() }
+            : {}),
+          destinations: destinations.map((d) => ({
+            locationId: d.location.value,
+            quantity: Number(d.amount.value),
             ...(d.sources.size
               ? {
-                  procedencias: [...d.sources]
+                  contributions: [...d.sources]
                     .filter(([, input]) => Number(input.value) > 0)
-                    .map(([porcionId, input]) => ({ porcionId, cantidad: Number(input.value) })),
+                    .map(([portionId, input]) => ({ portionId, quantity: Number(input.value) })),
                 }
               : {}),
           })),
         };
         void this.run(async () => {
-          await this.request(editing ? "update_movement" : "register_movement", {
-            command_id: commandId,
-            reason: reason.input.value,
-            lot_id: options.lote.id,
-            movement_id: editing?.id,
-            payload,
-          });
-          if (saved) {
-            await saved();
-            return;
+          try {
+            await command.send(payload, ({ payload, ...envelope }) =>
+              "movement_id" in payload
+                ? this.api.correctMovement({ ...envelope, ...payload })
+                : this.api.createMovement({ ...envelope, ...payload }),
+            );
+          } finally {
+            this.freeze(container.closest("dialog") ?? this.shadowRoot!, command.uncertain);
           }
+          // Once acknowledged, only retry the read, never another write.
           container.replaceChildren(el("p", "Registrado", "font-semibold"));
+          actions.replaceChildren(
+            button("Actualizar", () => this.run(() => this.afterAccepted(saved))),
+          );
+          await this.afterAccepted(saved);
         });
       };
     };
-    source.input.onchange = renderSource;
+    source.input.onchange = () => void this.run(async () => renderSource());
     if (editing) renderSource();
+    return command;
   }
 }
 
@@ -1281,7 +1458,7 @@ class CardEditor extends HTMLElement {
     const entryId = this.config.entry_id;
     try {
       this.entries = await entries(this.ha);
-      const snapshot = entryId ? await request<Snapshot>(this.ha, entryId, "snapshot") : undefined;
+      const snapshot = entryId ? await new NativeClient(this.ha, entryId).getSnapshot() : undefined;
       if (entryId !== this.config.entry_id) return;
       this.snapshot = snapshot;
       this.loaded = true;
@@ -1334,7 +1511,9 @@ class CardEditor extends HTMLElement {
     if (this.config.type === "custom:registros-camera-card") {
       const camera = select(
         "Cámara",
-        (this.snapshot?.camaras ?? []).map((c) => ({ value: c.ubicacionId, label: c.nombre })),
+        (this.snapshot?.locations ?? [])
+          .filter((l) => !l.archived && l.kind !== "terminal")
+          .map((l) => ({ value: l.id, label: l.name })),
         this.config.location_id,
       );
       camera.input.onchange = () => this.change("location_id", camera.input.value);
