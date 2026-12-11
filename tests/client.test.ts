@@ -213,7 +213,7 @@ test("business event IDs are opaque nonempty strings, independent of stream and 
 test("history labels retain archived names and distinguish unknown locations from entry", () => {
   assert.equal(locationName(snapshot.locations, null), "Entrada");
   assert.equal(locationName(snapshot.locations, "archived"), "Cámara archivada");
-  assert.equal(locationName(snapshot.locations, "unknown-id"), "unknown-id");
+  assert.equal(locationName(snapshot.locations, "unknown-id"), "Ubicación no disponible");
   assert.equal(isCorrected(movement), false);
   assert.equal(isCorrected({ ...movement, lastReceipt: receipt(ids.correction, 14) }), true);
   assert.equal(isCorrected({ ...movement, sourceLocationId: null }), false);

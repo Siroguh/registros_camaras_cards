@@ -21,7 +21,16 @@ import type {
   CommandReceipt,
 } from "./client";
 import { ReviewedCommand } from "./command";
-import { isCorrected, locationName, requireCorrectionProvenance } from "./presentation";
+import {
+  calendarDate,
+  isCorrected,
+  locationName,
+  pieces,
+  quantity,
+  requireCorrectionProvenance,
+  sensorName,
+  timestamp,
+} from "./presentation";
 
 type Config = {
   type: string;
@@ -47,7 +56,7 @@ const localTime = (value: number) => {
 };
 const ranges = (r: Limits | null) =>
   r
-    ? `${r.temperature.min}–${r.temperature.max} °C · ${r.humidity.min}–${r.humidity.max} %`
+    ? `${quantity(r.temperature.min)}–${quantity(r.temperature.max)} °C · ${quantity(r.humidity.min)}–${quantity(r.humidity.max)} %`
     : "Sin consigna";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
@@ -61,6 +70,15 @@ function button(text: string, action: () => void | Promise<void>) {
   node.type = "button";
   node.onclick = () => void action();
   return node;
+}
+function technicalDetails(values: [string, string | number][]) {
+  const details = el("details", "", "text-sm text-ha-secondary");
+  details.dataset.technical = "";
+  details.append(el("summary", "Detalles técnicos", "cursor-pointer"));
+  const list = el("dl", "", "mt-2 grid gap-1 break-words");
+  for (const [label, value] of values) list.append(el("dt", label), el("dd", String(value)));
+  details.append(list);
+  return details;
 }
 function field(label: string, type = "text", value = "", required = true) {
   const wrapper = el("label", "", "grid min-w-0 gap-1.5 text-sm");
@@ -580,6 +598,7 @@ class CameraCard extends BaseCard {
           location,
           chamber: this.snapshot.chambers.find((c) => c.locationId === location.id),
           revision: this.snapshot.revision,
+          monitor: this.snapshot.monitor,
         }
       : undefined;
   }
@@ -590,11 +609,13 @@ class CameraCard extends BaseCard {
     )
       return;
     const scroll = this.body.scrollTop;
-    const expanded = this.body.querySelector("details")?.open;
+    const expanded = [...this.body.querySelectorAll<HTMLDetailsElement>("details[data-section]")]
+      .filter((details) => details.open)
+      .map((details) => details.dataset.section);
     const focused = (this.shadowRoot!.activeElement as HTMLElement | null)?.textContent;
     this.render();
-    const details = this.body.querySelector("details");
-    if (details) details.open = Boolean(expanded);
+    for (const details of this.body.querySelectorAll<HTMLDetailsElement>("details[data-section]"))
+      details.open = expanded.includes(details.dataset.section);
     this.body.scrollTop = scroll;
     if (focused)
       [...this.actions.querySelectorAll("button")]
@@ -615,8 +636,12 @@ class CameraCard extends BaseCard {
         const state = id ? this.ha?.states[id] : undefined;
         const value = state?.state.trim() ?? "";
         const number = value ? Number(value) : NaN;
+        const unit = key === "temperature" ? "°C" : "%";
+        const sourceUnit = state?.attributes.unit_of_measurement;
         node.textContent = Number.isFinite(number)
-          ? `${format.format(number)} ${state?.attributes.unit_of_measurement ?? ""}`.trim()
+          ? sourceUnit === undefined || sourceUnit === unit
+            ? `${format.format(number)} ${unit}`
+            : "—"
           : value && !["unknown", "unavailable"].includes(value)
             ? value
             : "—";
@@ -651,6 +676,13 @@ class CameraCard extends BaseCard {
     this.body.append(
       el("p", chamber?.effective ? `Consigna: ${ranges(chamber.effective)}` : "Sin consigna"),
     );
+    const monitor = camera.monitor;
+    const stages = {
+      idle: "al día",
+      reserve: "recogiendo",
+      evaluate: "evaluando",
+      ack: "confirmando",
+    };
     const reasons: Record<string, string> = {
       conflict: "Conflicto de planes: los lotes tienen rangos incompatibles.",
       no_plan: "Hay lotes sin un plan asignado.",
@@ -666,9 +698,11 @@ class CameraCard extends BaseCard {
       this.body.append(el("p", "Automática", "text-sm text-ha-secondary"));
     if (chamber?.manual)
       this.body.append(
+        el("p", `Consigna manual hasta ${timestamp(chamber.manual.endsAt)}`),
         el(
           "p",
-          `Manual hasta ${new Date(chamber.manual.endsAt).toLocaleString(this.ha?.locale?.language, { dateStyle: "short", timeStyle: "short" })}`,
+          `Motivo: ${chamber.manual.reason}`,
+          "text-sm text-ha-secondary whitespace-pre-wrap",
         ),
       );
     if (chamber?.proposal) {
@@ -677,6 +711,11 @@ class CameraCard extends BaseCard {
           "p",
           `Pendiente: ${ranges(chamber.proposal.limits)}`,
           "border-t border-solid border-ha-border pt-3",
+        ),
+        el(
+          "p",
+          `${chamber.proposal.overdue ? "Revisión pendiente desde" : "Revisar antes de"} ${timestamp(chamber.proposal.dueAt)}`,
+          "text-sm text-ha-secondary",
         ),
       );
       this.actions.append(button("Revisar", () => this.confirm(camera)));
@@ -691,15 +730,59 @@ class CameraCard extends BaseCard {
     } else this.actions.append(button("Consigna manual", () => this.manual(camera)));
     this.actions.append(button("Actualizar", () => this.refresh()));
     const lots = el("details");
+    lots.dataset.section = "lots";
     const occupants = chamber ? chamber.occupants : [];
-    lots.append(el("summary", `Lotes (${occupants.length})`, "cursor-pointer"));
+    lots.append(
+      el(
+        "summary",
+        `Lotes (${occupants.length}) · ${pieces(occupants.reduce((total, lot) => total + lot.quantity, 0))}`,
+        "cursor-pointer",
+      ),
+    );
     const list = el("ul", "", "mt-2 grid gap-2");
-    for (const lot of occupants)
-      list.append(
-        el("li", `${this.snapshot!.lotCodes[lot.lotId] ?? lot.lotId} · ${lot.quantity} ud`),
+    if (!occupants.length) list.append(el("li", "No hay lotes en esta cámara."));
+    for (const lot of occupants) {
+      const item = el("li", "", "grid gap-1");
+      item.append(
+        el(
+          "p",
+          `${this.snapshot!.lotCodes[lot.lotId] ?? "Lote sin código disponible"} · ${pieces(lot.quantity)}`,
+        ),
+        el(
+          "p",
+          `Edad del lote: ${quantity(lot.age)} ${lot.age === 1 ? "día" : "días"} · ${ranges(lot.limits)}`,
+          "text-sm text-ha-secondary",
+        ),
       );
+      if (!this.snapshot!.lotCodes[lot.lotId])
+        item.append(technicalDetails([["Referencia del lote", lot.lotId]]));
+      list.append(item);
+    }
     lots.append(list);
     this.body.append(lots);
+    const sync = el("details", "", "text-sm text-ha-secondary");
+    sync.dataset.section = "sync";
+    sync.append(
+      el(
+        "summary",
+        monitor
+          ? `Sincronización: ${monitor.error ? "recuperación pendiente" : monitor.revision === 0 ? "sin iniciar" : stages[monitor.stage]}`
+          : "Datos de la cámara",
+        "cursor-pointer",
+      ),
+      el("p", `Datos consultados: ${timestamp(this.snapshot!.sampledAt)}`),
+      technicalDetails([
+        ["Referencia de cámara", camera.location.id],
+        ["Revisión", camera.revision],
+      ]),
+    );
+    if (monitor)
+      sync.append(
+        el("p", `Comprobación cada ${quantity(monitor.intervalSeconds)} segundos`),
+        el("p", `Reportes pendientes: ${quantity(monitor.pendingReports)}`),
+        technicalDetails([["Fuente", monitor.sourceId]]),
+      );
+    this.body.append(sync);
     this.updateMeasurements();
   }
   private confirm(camera: Camera) {
@@ -709,6 +792,7 @@ class CameraCard extends BaseCard {
     const pending = camera.chamber!.proposal!;
     const { dialog, form, restoreFocus } = this.dialog("Cambio de consigna");
     form.append(
+      el("p", camera.location.name, "font-semibold"),
       el("p", `Actual: ${ranges(camera.chamber!.effective)}`),
       el("p", `Propuesta: ${ranges(pending.limits)}`),
     );
@@ -741,7 +825,11 @@ class CameraCard extends BaseCard {
       camera.revision,
     );
     const { dialog, form, restoreFocus } = this.dialog("Finalizar manual");
-    form.append(el("p", ranges(manual.limits)));
+    form.append(
+      el("p", camera.location.name, "font-semibold"),
+      el("p", ranges(manual.limits)),
+      el("p", `Motivo original: ${manual.reason}`),
+    );
     const submit = button("Confirmar", () => {});
     submit.type = "submit";
     this.dockSubmit(form, submit);
@@ -773,6 +861,14 @@ class CameraCard extends BaseCard {
   private manual(camera: Camera, existing?: Manual) {
     const command = new ReviewedCommand<ScheduleManual | ReplaceManual>(camera.revision);
     const { dialog, form, restoreFocus } = this.dialog("Consigna manual");
+    form.append(
+      el("p", camera.location.name, "font-semibold"),
+      el(
+        "p",
+        "Las fechas del formulario usan la hora local de este dispositivo.",
+        "text-sm text-ha-secondary",
+      ),
+    );
     const startValue = localNow();
     const endValue = existing ? localTime(existing.endsAt) : "";
     const start = field("Desde", "datetime-local", startValue);
@@ -921,7 +1017,7 @@ class LotCard extends BaseCard {
     const command = new ReviewedCommand<CreateLot, CommandReceipt>(this.snapshot!.revision);
     const code = field("Código del lote");
     code.input.maxLength = 200;
-    const quantity = field("Cantidad (ud)", "number");
+    const quantity = field("Cantidad (piezas)", "number");
     quantity.input.min = "1";
     quantity.input.step = "1";
     quantity.input.max = String(Number.MAX_SAFE_INTEGER);
@@ -944,16 +1040,22 @@ class LotCard extends BaseCard {
         started_on: start.input.value,
       };
       void this.run(async () => {
+        let registered = payload;
         try {
-          await command.send(payload, ({ payload, ...envelope }) =>
-            this.api.createLot({ ...envelope, ...payload }),
-          );
+          await command.send(payload, ({ payload, ...envelope }) => {
+            registered = payload;
+            return this.api.createLot({ ...envelope, ...payload });
+          });
         } finally {
           this.freeze(this.shadowRoot!, command.uncertain);
         }
         this.actions.replaceChildren();
         this.body.replaceChildren(
           el("p", "Lote creado", "font-semibold"),
+          el(
+            "p",
+            `${registered.code} · ${pieces(registered.quantity)} · Inicio: ${calendarDate(registered.started_on)}`,
+          ),
           button("Nuevo", () =>
             this.run(async () => {
               this.snapshot = await this.api.getSnapshot();
@@ -994,7 +1096,7 @@ class MovementCard extends BaseCard {
     const history = el("div", "", "grid gap-3");
     let command: ReviewedCommand<CreateMovement | CorrectMovement, CommandReceipt> | undefined;
     let reviewedSelection: { lotId: string; occurredOn: string } | undefined;
-    const more = button("Más", () => this.run(() => loadLots(false)));
+    const more = button("Más lotes", () => this.run(() => loadLots(false)));
     const loadLots = async (reset = true) => {
       command?.assertEditable();
       const sequence = ++this.sequence;
@@ -1097,10 +1199,12 @@ class MovementCard extends BaseCard {
     const movements = history.operations.filter((movement) => !movement.annulled);
     details.append(el("summary", `Movimientos (${movements.length})`, "cursor-pointer"));
     const list = el("div", "", "mt-3 grid gap-3");
+    if (!movements.length)
+      list.append(el("p", "No hay movimientos vigentes registrados para este lote."));
     const ordered = [...movements].reverse();
     const name = (id: string | null) => locationName(this.snapshot?.locations ?? [], id);
     let count = 0;
-    const more = button("Más", () => append());
+    const more = button("Más movimientos", () => append());
     const append = (size = 10) => {
       const scroll = this.body.scrollTop;
       for (const movement of ordered.slice(count, count + size)) {
@@ -1108,7 +1212,7 @@ class MovementCard extends BaseCard {
         row.append(
           el(
             "p",
-            `${movement.occurredOn} · #${movement.sequence}${isCorrected(movement) ? " · Corregido" : ""}`,
+            `${calendarDate(movement.occurredOn)} · ${movement.sourceLocationId === null ? "Entrada de lote" : "Traslado"}${isCorrected(movement) ? " · Corregido" : ""}`,
             "text-sm text-ha-secondary",
           ),
         );
@@ -1116,11 +1220,32 @@ class MovementCard extends BaseCard {
           row.append(
             el(
               "p",
-              `${name(movement.sourceLocationId)} → ${name(destination.locationId)} · ${destination.quantity} ud`,
+              `${name(movement.sourceLocationId)} → ${name(destination.locationId)} · ${pieces(destination.quantity)}`,
             ),
           );
         if (movement.notes)
           row.append(el("p", movement.notes, "text-sm text-ha-secondary whitespace-pre-wrap"));
+        row.append(
+          el("p", `Registrado: ${timestamp(movement.recordedAt)}`, "text-sm text-ha-secondary"),
+        );
+        row.append(
+          technicalDetails([
+            ["Referencia del movimiento", movement.id],
+            ["Orden del movimiento", movement.sequence],
+            ["Referencia del autor", movement.actor.userId],
+            [
+              "Origen del registro",
+              movement.actor.type === "integration" ? "Integración" : "Usuario",
+            ],
+            ["Comando", movement.lastReceipt.commandId],
+            ["Revisión", movement.lastReceipt.version],
+            ["Referencia de origen", movement.sourceLocationId ?? "Entrada"],
+            ...movement.destinations.map((destination): [string, string] => [
+              "Referencia de destino",
+              destination.locationId,
+            ]),
+          ]),
+        );
         if (movement.sourceLocationId !== null)
           row.append(
             Object.assign(
@@ -1153,7 +1278,15 @@ class MovementCard extends BaseCard {
     form.replaceWith(content);
     const date = field("Fecha", "date", movement.occurredOn);
     const fields = el("div", "", "grid gap-4");
-    content.append(date.wrapper, fields);
+    content.append(
+      el(
+        "p",
+        `Lote ${this.lots.find((lot) => lot.id === lotId)?.code ?? this.snapshot?.lotCodes[lotId] ?? "sin código disponible"} · ${calendarDate(movement.occurredOn)}`,
+        "font-semibold",
+      ),
+      date.wrapper,
+      fields,
+    );
     let command: ReviewedCommand<CreateMovement | CorrectMovement, CommandReceipt> | undefined;
     let reviewedDate: string | undefined;
     const load = async () => {
@@ -1286,7 +1419,7 @@ class MovementCard extends BaseCard {
       }[] = [];
       const updateSummary = () => {
         const total = destinations.reduce((sum, d) => sum + Number(d.amount.value), 0);
-        summary.textContent = `Salida: ${total} ud · Restante: ${available - total} ud`;
+        summary.textContent = `Salida: ${pieces(total)} · Restante: ${pieces(available - total)}`;
       };
       const add = (initial?: Destination) => {
         const node = el("div", "", "grid min-w-0 gap-3 border border-solid border-ha-border p-3");
@@ -1312,7 +1445,7 @@ class MovementCard extends BaseCard {
           node.append(el("p", "Procedencia", "text-sm text-ha-secondary"));
           for (const portion of portions) {
             const f = field(
-              `#${portion.sequence} · ${portion.occurredAt} · ${portion.precision} · ${portion.remaining} ud`,
+              `Partida ${portion.sequence} · ${timestamp(portion.occurredAt)} · ${portion.precision === "mixed" ? "Procedencia mezclada" : "Procedencia identificada"} · ${pieces(portion.remaining)} disponibles`,
               "number",
               String(
                 initial?.contributions?.find((p) => p.portionId === portion.id)?.quantity ?? 0,
@@ -1530,7 +1663,7 @@ class CardEditor extends HTMLElement {
           )
           .map(([id, state]) => ({
             value: id,
-            label: String(state.attributes.friendly_name ?? id),
+            label: sensorName(String(state.attributes.friendly_name ?? id)),
           }));
         const sensor = select(label, items, this.config[key], false);
         sensor.input.onchange = () => this.change(key, sensor.input.value);

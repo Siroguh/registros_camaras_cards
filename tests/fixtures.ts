@@ -27,6 +27,17 @@ export const snapshot: Snapshot = {
   revision: 12,
   centreId: "villarroya-01-01",
   planRevision: 12,
+  monitor: {
+    sourceId: "villarroya-01-01",
+    intervalSeconds: 300,
+    revision: 1,
+    stage: "idle",
+    evaluatedOffset: 1000,
+    pendingReports: 0,
+    requestedAt: 1795777200000,
+    nextAt: 1795777500000,
+    error: null,
+  },
   sampledAt: "2026-11-27T12:00:00Z",
   tasks: [],
   locations: [

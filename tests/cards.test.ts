@@ -334,15 +334,17 @@ test("lot creation freezes the native request and displays acceptance without a 
   const card = await makeCard("lot", hass);
   const root = card.shadowRoot!;
   field(root, "Código del lote").value = "Lote original";
-  field(root, "Cantidad (ud)").value = "10";
+  field(root, "Cantidad (piezas)").value = "10";
   await submit(root);
   assert.equal(field(root, "Código del lote").disabled, true);
   assert.equal(button(root, "Actualizar revisión").disabled, true);
   field(root, "Código del lote").value = "Lote editado";
-  field(root, "Cantidad (ud)").value = "99";
+  field(root, "Cantidad (piezas)").value = "99";
   await submit(root);
   assert.deepEqual(sent[1], sent[0]);
   assert.match(root.textContent!, /Lote creado/);
+  assert.match(root.textContent!, /Lote original · 10 piezas/);
+  assert.doesNotMatch(root.textContent!, /Lote editado/);
   assert.equal(root.querySelector("form"), null);
 });
 
@@ -537,6 +539,72 @@ for (const service of ["confirm_proposal", "finish_manual"] as const) {
     assert.equal(sent.filter((message) => message.service === "get_snapshot").length, 1);
   });
 }
+
+test("camera presentation keeps lot codes, quantities and alerts readable and technical references collapsed", async (t) => {
+  const data = structuredClone(snapshot);
+  const { hass } = connection((message) =>
+    message.service === "get_snapshot" ? { response: data } : reads(message),
+  );
+  data.lotCodes[ids.lot] = "0426/01";
+  data.chambers[0]!.effective!.temperature.min = 2.5;
+  data.chambers[0]!.proposal!.overdue = true;
+  const card = await connectCard("camera", hass);
+  t.after(() => card.remove());
+  const root = card.shadowRoot!;
+  assert.match(root.textContent!, /2,5–6 °C/);
+  assert.match(root.textContent!, /Lotes \(1\) · 10 piezas/);
+  assert.match(root.textContent!, /0426\/01 · 10 piezas/);
+  assert.match(root.textContent!, /Edad del lote: 1 día/);
+  assert.match(root.textContent!, /Revisión pendiente desde/);
+  assert.equal(root.querySelector<HTMLDetailsElement>("[data-technical]")!.open, false);
+  const lots = root.querySelector<HTMLDetailsElement>('[data-section="lots"]')!;
+  const sync = root.querySelector<HTMLDetailsElement>('[data-section="sync"]')!;
+  lots.open = true;
+  sync.open = true;
+  data.revision++;
+  await card.refresh();
+  assert.equal(root.querySelector<HTMLDetailsElement>('[data-section="lots"]')!.open, true);
+  assert.equal(root.querySelector<HTMLDetailsElement>('[data-section="sync"]')!.open, true);
+
+  const missing = structuredClone(snapshot);
+  missing.lotCodes = {};
+  delete missing.monitor;
+  const unresolved = await makeCard("camera", hass, missing);
+  assert.match(unresolved.shadowRoot!.textContent!, /Datos de la cámara/);
+  const item = unresolved.shadowRoot!.querySelector("li")!;
+  assert.match(item.textContent!, /Lote sin código disponible/);
+  assert.match(item.querySelector("[data-technical]")!.textContent!, new RegExp(ids.lot));
+  assert.equal(item.querySelector("p")!.textContent!.includes(ids.lot), false);
+});
+
+test("movement history and correction forms show local dates and provenance without changing command identifiers", async () => {
+  const { hass, sent } = connection(reads);
+  const card = await makeCard("movement", hass);
+  const root = card.shadowRoot!;
+  await change(field(root, "Lote"), ids.lot);
+  const historyView = root.querySelector("details")!;
+  assert.match(historyView.textContent!, /27\/11\/2026 · Traslado/);
+  assert.match(historyView.textContent!, /Cámara → Almacén · 5 piezas/);
+  assert.match(historyView.textContent!, /27\/11\/2026, 13:00 \(Madrid\)/);
+  const technical = historyView.querySelector<HTMLDetailsElement>("[data-technical]")!;
+  assert.equal(technical.open, false);
+  assert.ok(technical.textContent!.includes(ids.movement));
+  const business = historyView.cloneNode(true) as HTMLElement;
+  business.querySelectorAll("[data-technical]").forEach((node) => node.remove());
+  assert.equal(business.textContent!.includes(ids.movement), false);
+  button(root, "Corregir").click();
+  await setImmediate();
+  const dialog = root.querySelector("dialog")!;
+  assert.equal(field(dialog, "Fecha").value, "2026-11-27");
+  assert.match(dialog.textContent!, /26\/11\/2026, 00:00 \(Madrid\)/);
+  assert.match(dialog.textContent!, /Procedencia identificada · 10 piezas disponibles/);
+  assert.equal(
+    sent
+      .filter((message) => message.service === "get_movement_history")
+      .every((message) => (message.service_data as { lot_id: string }).lot_id === ids.lot),
+    true,
+  );
+});
 
 test("sparse empty locations remain usable; physical sensors and conflict messages remain visible", async () => {
   const { hass } = connection(reads);

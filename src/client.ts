@@ -67,6 +67,17 @@ export type Location = {
   description: string | null;
 };
 export type Snapshot = {
+  monitor?: {
+    sourceId: string;
+    intervalSeconds: number;
+    revision: number;
+    stage: "idle" | "reserve" | "evaluate" | "ack";
+    evaluatedOffset: number | null;
+    pendingReports: number;
+    requestedAt: number;
+    nextAt: number | null;
+    error: "source" | "evaluation" | "ack" | "cursor" | null;
+  };
   apiVersion: 1;
   status: "ready" | "pending";
   revision: number;
